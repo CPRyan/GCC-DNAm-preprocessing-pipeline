@@ -42,8 +42,10 @@ FIXED_PATHS <- list(
   SystemsAge_data = "data/SystemsAge_data.qs2"
 )
 
-# Output subfolders created inside paths$output_dir (not user-configurable)
-OUTPUT_SUBDIRS <- c(output_data = "data", output_figures = "figures", output_logs = "logs")
+# Output subfolders created inside paths$output_dir (not user-configurable). FAST_qc_output, inside
+# data/, has the tables and plots of the run checks (see qc_output_file() in R/derived_variables.R)
+OUTPUT_SUBDIRS <- c(output_data = "data", output_figures = "figures", output_logs = "logs",
+                    output_qc = "data/FAST_qc_output")
 # ------------------------------------------------------------------------------
 
 load_config <- function(config_file) {
@@ -94,7 +96,13 @@ load_config_from_cli <- function(pipeline_root) {
   # Resolve the output folders to full paths and create them
   for (key in c("output_dir", names(OUTPUT_SUBDIRS))) {
     config$paths[[key]] <- config_path(config, path.expand(config$paths[[key]]))
+    # the folder of the FAST QC output is only made when FAST QC is on (FAST_QC in the config)
+    if (key == "output_qc" && !fast_qc_enabled(config)) next
     dir.create(config$paths[[key]], recursive = TRUE, showWarnings = FALSE)
+  }
+  # one folder for each step inside the data folder (STEP_FOLDER in R/paths.R)
+  for (folder in unique(STEP_FOLDER)) {
+    dir.create(file.path(config$paths$output_data, folder), recursive = TRUE, showWarnings = FALSE)
   }
   
   # Start the log of this run: every script loads its config here, so every script

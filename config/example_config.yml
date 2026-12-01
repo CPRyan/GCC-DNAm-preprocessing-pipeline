@@ -12,7 +12,7 @@ paths:
   # Use full paths: no "~" and no relative paths.
   idat_dir: /full/path/to/idats                  # folder with the .idat files (subfolders are searched)
   sample_sheet: /full/path/to/sample_sheet.csv   # your sample sheet (columns: see the README)
-  output_dir: /full/path/to/output               # results go here; the subfolders data/, figures/ and logs/ are created for you
+  output_dir: /full/path/to/output               # results go here; the subfolders data/ (a folder for each step, and FAST_qc_output/ inside), figures/ and logs/ are created for you
 
 
 # ==============================================================================
@@ -20,7 +20,7 @@ paths:
 # The defaults work for most studies. Change them only if you need to.
 # ==============================================================================
 
-# ---- Column names of your sample sheet -------------------------------------------
+# ---- Column names of your sample sheet -----------------------------------------------
 sample_sheet:
   sample_id_col: IDATid                  # unique sample ID (usually Sentrix_ID + "_" + Sentrix_Position)
   basename_col: null                     # only if your sheet has the IDAT file names; then Sentrix columns are not needed
@@ -30,14 +30,24 @@ sample_sheet:
   sex_col: Female                        # reported sex for the sex check: 1 = female, 0 = male
   name_col: Sample_Name                  # required: your name or ID for each sample, shown next to the IDATid in the logs, the report and the output tables
 
-# ---- Memory: split the samples into chunks if the data do not fit in memory ---------
+# ---- Memory: split the samples into chunks if the data do not fit in memory ----------
 chunking:
   n_chunks: 1                            # 1 = no chunking; use 2 or more for large studies
   grouping_cols:                         # samples with the same value stay in the same chunk
     - SubjectID                          # no SubjectID in your sheet? delete this line and the one above
   seed: 123
 
-# ---- Which results to calculate on the Noob-normalized data -------------------------
+# ---- Replicates -----------------------------------------------------------------------
+# If your study has replicates, the pipeline can correlate the BMIQ betas of every pair of replicates
+# Note: A group of three replicates gives three pairs (etc.)
+# Mark the replicates in the sample sheet: samples that are replicates of each other have the same value
+# in the column below; samples that are not replicated have an empty value.
+replicates:
+  enabled: false                         # true = correlate the replicates in step 09 (off by default; it is a check of FAST QC, so it also needs FAST_QC: enabled: true). With FAST QC on and no replicates, the run goes to the end and is marked FAILED: the replicates are missing
+  group_cols:                            # sample sheet column(s) that identify a group of replicates
+    - Replicate_Group                     # the replicates of one sample must have the same value here
+
+# ---- Which results to calculate on the Noob-normalized data --------------------------
 noob_downstream:
   cell_counts: true
   cell_reference: FlowSorted.Blood.EPIC  # or FlowSorted.BloodExtended.EPIC (restricted access)
@@ -112,7 +122,7 @@ bmiq:
   n_cores: 1                             # BMIQ is the slowest step; more cores make it faster (Linux and Mac)
   verbose: true                          # false = one short line per sample in the log
 
-# ---- After BMIQ: FraminghamPACE, report and figures -------------------------------------------
+# ---- BMIQ downstream: FraminghamPACE, report and figures -----------------------------------------------------------------
 bmiq_downstream:
   framinghampace: true                   # run FraminghamPACE (ElasticNet and Ridge) on the BMIQ betas
   report: true                           # write the PDF report and the methods summary text file
@@ -125,3 +135,22 @@ bmiq_downstream:
     pace_by_sex: true                    # pace scores by sex
     beta_distribution: true              # density of the BMIQ betas
     m_distribution: true                 # density of the M values
+
+# ---- FAST QC: checks of the run ----------------------------------------------------------------------------
+FAST_QC:
+  enabled: true                          # true = all of FAST QC, false = none of it
+  probe_pass_rate_min_percent: 80        # of the probes left after the SNP, cross-reactive and XY probes are excluded, at least this % must also pass the bead count and detection p-value filters (all chunks together: the probes kept in every chunk)
+  bead_count_min: 3                      # the mean bead count of a sample must be at least this ...
+  bead_count_min_percent: 95             # ... in at least this % of the samples
+  detection_p_max: 0.05                  # the average detection p-value of a sample must be below this ...
+  detection_p_min_percent: 95            # ... in at least this % of the samples
+  dip_p_threshold: 0.05                  # a sample with a dip test p-value below this is called non-unimodal
+  dip_min_percent: 95                    # the run is marked FAILED if fewer than this % of the samples are non-unimodal
+  replicate_correlation_threshold: 0.9   # a pair of replicates with a Pearson correlation above this passes (blue in the plot); the others are flagged (dark red). Nothing is removed
+  control_pca_variance_percent: 80       # information only (does not decide if the run passes): the number of control-probe PCs that explain at least this % of the variance is shown in the report
+  plots:                                 # each plot can be switched off; `plots: false` switches all off
+    probe_pass_rate: true                # probe QC pass rate, all chunks together and each chunk
+    bead_count: true                     # mean bead count of every sample
+    detection_pvalue: true               # average detection p-value of every sample
+    replicate_correlations: true         # correlation of every pair of replicates (only with replicates: enabled)
+    control_probes_pca: true             # variance explained by the control-probe PCs

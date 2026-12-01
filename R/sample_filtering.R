@@ -139,6 +139,16 @@ save_good_sample_rgset <- function(config, chunk) {
   decisions <- apply_sample_filtering(config, chunk)
   rgset <- readRDS(raw_rgset_file(config, chunk))
   keep <- decisions$sample_id[!decisions$removed_from_pipeline]
+  # without samples there is nothing to normalize: stop here, with the reason, instead of in step 05
+  if (!length(keep)) {
+    failed <- sort(unique(unlist(strsplit(
+      decisions$failed_metrics_used_for_filtering[decisions$removed_from_pipeline], ";", fixed = TRUE))))
+    stop("All ", nrow(decisions), " samples of chunk ", chunk, " were removed by sample QC, so there is nothing ",
+         "to normalize. Failed metric(s) used for filtering: ", paste(failed, collapse = ", "), ". ",
+         "Check the thresholds (qc_thresholds), or set the metric to false in sample_filtering to flag it ",
+         "without removing samples. The decisions are in ",
+         basename(qc_filtering_decisions_file(config, chunk)), ".", call. = FALSE)
+  }
   saveRDS(rgset[, colnames(rgset) %in% keep], good_rgset_file(config, chunk))
   invisible(good_rgset_file(config, chunk))
 }

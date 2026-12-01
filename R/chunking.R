@@ -1,4 +1,26 @@
-create_chunk_assignments <- function(manifest, n_chunks = 1, grouping_cols = NULL, seed = 123) {
+# Merges the groups that are joined by a key, so that all samples with the same key (a replicate
+# group) end up with the same group label. A sample without a key (NA) is not joined to anything.
+merge_groups_by_key <- function(groups, key) {
+  groups <- as.character(groups)
+  repeat {
+    changed <- FALSE
+    for (k in unique(key[!is.na(key)])) {
+      labels <- unique(groups[which(key == k)])
+      if (length(labels) > 1) {
+        groups[groups %in% labels] <- labels[1]
+        changed <- TRUE
+      }
+    }
+    if (!changed) break
+  }
+  groups
+}
+
+# Assigns every sample to a chunk. Samples with the same value in grouping_cols stay together.
+# replicate_cols (only when replicates are switched on in the config): the samples of one replicate
+# group also stay together, so that every pair of replicates is in one chunk, where step 09 correlates it.
+create_chunk_assignments <- function(manifest, n_chunks = 1, grouping_cols = NULL, seed = 123,
+                                     replicate_cols = NULL) {
   if (n_chunks <= 1) {
     manifest$chunk <- 1L
     return(manifest)
@@ -13,6 +35,9 @@ create_chunk_assignments <- function(manifest, n_chunks = 1, grouping_cols = NUL
       stop("Chunk grouping column(s) missing from manifest: ", paste(missing_cols, collapse = ", "), call. = FALSE)
     }
     groups <- do.call(paste, c(manifest[grouping_cols], sep = "||"))
+  }
+  if (!is.null(replicate_cols) && length(replicate_cols)) {
+    groups <- merge_groups_by_key(groups, replicate_group_key(manifest, replicate_cols))
   }
 
   split_idx <- split(seq_len(nrow(manifest)), groups)
