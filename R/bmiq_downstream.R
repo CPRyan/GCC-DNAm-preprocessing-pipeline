@@ -2,6 +2,9 @@
 # BMIQ downstream. All chunks by default; --chunk=N runs one chunk, and its merged
 # table and figures then cover that chunk only (file names end in _chunkN).
 #   0. M values from the BMIQ betas          (per chunk, saved per chunk)
+#   0b. dip test of unimodality of each sample's BMIQ betas (per chunk; one table in FAST_qc_output)
+#   0c. Pearson correlation between replicates (optional, `replicates: enabled: true`; per chunk;
+#       one table and a summary in FAST_qc_output)
 #   1. FraminghamPACE on the BMIQ betas      (per chunk, saved per chunk)
 #   2. merge of all downstream outputs into ONE table (cell_composition_and_clocks, in Derived_Variables)
 #   3. figures: cell counts, PC clocks vs age, pace-score distributions and by sex,
@@ -161,6 +164,295 @@ calculate_m_values <- function(config, chunk) {
   file <- study_file(config, "BMIQ_Mvalues", chunk = chunk, ext = "rds")
   saveRDS(m, file)
   invisible(file)
+}
+
+# ---------- 0b. DIP TEST OF THE BMIQ BETAS --------------------------------------
+# Hartigan's dip test of unimodality, one test per sample on its BMIQ beta values (all probes).
+# The null hypothesis is that the distribution is unimodal, so a p-value below the threshold
+# (FAST_QC: dip_p_threshold, default 0.05) means that the sample is non-unimodal.
+# DNA methylation data are normally bimodal (peaks near 0 and 1), so most samples are expected
+# to be non-unimodal; a sample that is unimodal (non_unimodal = FALSE) deserves a look.
+# Saved per chunk: sample_id, p_value, p_threshold, non_unimodal.
+dip_p_value <- function(x) {
+  x <- x[is.finite(x)]
+  if (length(x) < 4) return(NA_real_)
+  p <- NA_real_
+  # dip.test() can print messages; they are not needed here
+  suppressMessages(utils::capture.output({
+    p <- diptest::dip.test(x)$p.value
+  }))
+  p
+}
+
+calculate_dip_test <- function(config, chunk) {
+  require_package("diptest")
+  
+  threshold <- dip_p_threshold(config)
+  
+  betas <- readRDS(bmiq_betas_file(config, chunk))
+  n_cores <- as.integer(config$bmiq$n_cores %||% 1)
+  if (.Platform$OS.type == "windows") n_cores <- 1L
+  
+  # one test per sample (column); a sample that fails gets NA
+  one_sample <- function(j) tryCatch(dip_p_value(betas[, j]), error = function(e) NA_real_)
+  p <- parallel::mclapply(seq_len(ncol(betas)), one_sample, mc.cores = n_cores)
+  p <- vapply(p, function(r) if (is.numeric(r) && length(r) == 1) as.numeric(r) else NA_real_, numeric(1))
+  
+  res <- data.frame(sample_id = colnames(betas), p_value = p, p_threshold = threshold,
+                    non_unimodal = p < threshold, stringsAsFactors = FALSE)
+  
+  n_non <- sum(res$non_unimodal, na.rm = TRUE)
+  n_uni <- sum(!res$non_unimodal, na.rm = TRUE)
+  n_na  <- sum(is.na(res$non_unimodal))
+  message("Dip test (chunk ", chunk, "): ", nrow(res), " samples; non-unimodal (p < ", threshold, "): ", n_non,
+          "; unimodal: ", n_uni, if (n_na) paste0("; no p-value: ", n_na))
+  if (n_uni > 0) {
+    show <- utils::head(res$sample_id[which(!res$non_unimodal)], 10)
+    message("  unimodal samples", if (n_uni > 10) " (first 10)", ": ", paste(show, collapse = ", "))
+  }
+  
+  file <- study_file(config, "BMIQ_dip_test", chunk = chunk, ext = "csv")
+  utils::write.csv(res, file, row.names = FALSE)
+  invisible(file)
+}
+
+# The numbers for the report from the dip test table (columns p_value, p_threshold, non_unimodal):
+# a two-column table (Metric, Value), the number of samples without a p-value, and the numbers for the
+# run check: samples, samples with a p-value (n_tested), non-unimodal samples (n_non) and their
+# percentage of the tested samples
+dip_test_summary <- function(tbl) {
+  n_tested <- sum(!is.na(tbl$non_unimodal))
+  summary <- data.frame(
+    Metric = c("N. samples", "p-value threshold", "N. non-unimodal", "Percent non-unimodal"),
+    Value  = c(as.character(nrow(tbl)), format(tbl$p_threshold[1]),
+               as.character(sum(tbl$non_unimodal, na.rm = TRUE)),
+               if (n_tested) sprintf("%.1f%%", 100 * mean(tbl$non_unimodal, na.rm = TRUE)) else "NA"),
+    stringsAsFactors = FALSE
+  )
+  list(summary = summary, n_no_p = nrow(tbl) - n_tested,
+       n_samples = nrow(tbl), n_tested = n_tested, n_non = sum(tbl$non_unimodal, na.rm = TRUE),
+       percent = if (n_tested) 100 * mean(tbl$non_unimodal, na.rm = TRUE) else NA_real_)
+}
+
+# A sample with a dip test p-value below this is non-unimodal (FAST_QC: dip_p_threshold, default 0.05)
+dip_p_threshold <- function(config) {
+  x <- suppressWarnings(as.numeric(fast_qc_value(config, "dip_p_threshold", (config$bmiq_downstream %||% list())$dip_p_threshold, 0.05)))
+  if (length(x) != 1 || is.na(x) || x <= 0 || x >= 1) {
+    stop("FAST_QC: dip_p_threshold must be a number between 0 and 1", call. = FALSE)
+  }
+  x
+}
+
+# Run check: the run is marked FAILED if fewer than this percentage of the samples are
+# non-unimodal (FAST_QC: dip_min_percent, default 95)
+dip_min_percent <- function(config) {
+  x <- suppressWarnings(as.numeric(fast_qc_value(config, "dip_min_percent", (config$bmiq_downstream %||% list())$dip_min_percent, 95)))
+  if (length(x) != 1 || is.na(x) || x <= 0 || x > 100) {
+    stop("FAST_QC: dip_min_percent must be a number above 0 and up to 100", call. = FALSE)
+  }
+  x
+}
+
+# The same four numbers for the summary CSV file in FAST_qc_output: columns metric and value
+# (percent_non_unimodal is a number from 0 to 100)
+dip_test_summary_table <- function(tbl) {
+  n_tested <- sum(!is.na(tbl$non_unimodal))
+  data.frame(
+    metric = c("n_samples", "p_value_threshold", "n_non_unimodal", "percent_non_unimodal"),
+    value  = c(nrow(tbl), as.numeric(tbl$p_threshold[1]), sum(tbl$non_unimodal, na.rm = TRUE),
+               if (n_tested) round(100 * mean(tbl$non_unimodal, na.rm = TRUE), 1) else NA_real_),
+    stringsAsFactors = FALSE
+  )
+}
+
+# ---------- 0c. REPLICATE CORRELATIONS (BMIQ betas) ---------------------------
+# Optional: switched on with `replicates: enabled: true` in the config (off by default).
+# Samples with the same value in the replicate column(s) of the sample sheet (`replicates: group_cols`,
+# default Replicate_Group) are replicates of each other. For every replicate group, the Pearson
+# correlation of the BMIQ betas (all probes of the chunk) is calculated for every pair of samples:
+# a group of three samples gives the pairs 1-2, 1-3 and 2-3.
+# Step 01 keeps the samples of a replicate group in the same chunk. A replicate that was removed by
+# the sample QC is not in the BMIQ betas, so the pairs with it are left out.
+# Saved per chunk: replicate_group, sample_1, sample_2 (the sample IDs = IDATid) and correlation.
+
+# Correlation of every pair of samples of each replicate group.
+# beta_mat: probes in rows, samples in columns (named by sample ID);
+# groups: the replicate group of every column of beta_mat (NA = not part of a group)
+replicate_correlations <- function(beta_mat, groups, method = "pearson") {
+  beta_mat <- as.matrix(beta_mat)
+  groups   <- stats::setNames(as.character(groups), colnames(beta_mat))
+  groups   <- groups[!is.na(groups)]
+
+  split_samples <- split(names(groups), groups)
+  split_samples <- split_samples[lengths(split_samples) > 1]
+
+  empty <- data.frame(replicate_group = character(), sample_1 = character(), sample_2 = character(),
+                      correlation = numeric(), stringsAsFactors = FALSE)
+  if (!length(split_samples)) return(empty)
+
+  pairs <- do.call(rbind, lapply(names(split_samples), function(group_name) {
+    pair_matrix <- utils::combn(split_samples[[group_name]], 2)
+    data.frame(replicate_group = group_name, sample_1 = pair_matrix[1, ], sample_2 = pair_matrix[2, ],
+               stringsAsFactors = FALSE)
+  }))
+  pairs$correlation <- vapply(seq_len(nrow(pairs)), function(i) {
+    stats::cor(beta_mat[, pairs$sample_1[[i]]], beta_mat[, pairs$sample_2[[i]]],
+               use = "pairwise.complete.obs", method = method)
+  }, numeric(1))
+  rownames(pairs) <- NULL
+  pairs
+}
+
+calculate_replicate_correlations <- function(config, chunk) {
+  rs       <- replicate_settings(config)
+  betas    <- readRDS(bmiq_betas_file(config, chunk))
+  manifest <- read_chunk_assignments(config)
+  key      <- replicate_group_key(manifest, rs$group_cols)
+  groups   <- key[match(colnames(betas), manifest$sample_id)]
+
+  res <- replicate_correlations(betas, groups)
+
+  fin <- res$correlation[is.finite(res$correlation)]
+  message("Replicate correlations (chunk ", chunk, "): ", nrow(res), " pair(s) in ",
+          length(unique(res$replicate_group)), " replicate group(s)",
+          if (length(fin)) paste0("; Pearson correlation: mean ", sprintf("%.4f", mean(fin)),
+                                  ", minimum ", sprintf("%.4f", min(fin))))
+  if (length(fin)) {
+    lowest <- res[which.min(res$correlation), ]
+    message("  lowest correlation: ", sprintf("%.4f", lowest$correlation), " (group ", lowest$replicate_group,
+            ": ", lowest$sample_1, " and ", lowest$sample_2, ")")
+  }
+  # pairs that do not pass the threshold: flagged only, nothing is removed because of it
+  below <- res[which(res$correlation <= rs$threshold), , drop = FALSE]
+  if (nrow(below)) {
+    shown <- utils::head(below[order(below$correlation), ], 5)
+    message("  ", nrow(below), " pair(s) with a correlation at or below the threshold (r <= ", rs$threshold, "): ",
+            paste0(shown$sample_1, " and ", shown$sample_2, " (r = ", sprintf("%.3f", shown$correlation), ")",
+                   collapse = "; "), if (nrow(below) > 5) "; ...")
+  }
+
+  in_chunk <- manifest$chunk == chunk
+
+  # samples that the chunk file assigns to this chunk, but that were not in this chunk when steps 02-08
+  # ran (the sample QC lists every sample of the chunk, removed or not): the chunk assignment was made
+  # again after those steps (n_chunks, chunking columns or sample sheet changed), so these samples are
+  # not in the BMIQ betas and every pair with them is missing
+  decisions_file <- qc_filtering_decisions_file(config, chunk)
+  if (file.exists(decisions_file)) {
+    ran <- utils::read.csv(decisions_file, stringsAsFactors = FALSE,
+                           colClasses = c(sample_id = "character"))$sample_id
+    not_run <- setdiff(manifest$sample_id[in_chunk], ran)
+    if (length(not_run)) {
+      warning(length(not_run), " of the ", sum(in_chunk), " samples that the chunk file assigns to chunk ", chunk,
+              " were not in this chunk when steps 02 to 08 ran, so they are not in the BMIQ betas (for example ",
+              paste(utils::head(not_run, 3), collapse = ", "), "), and the pairs with them are missing. ",
+              "The chunk assignment was probably made again after those steps (n_chunks, the chunking ",
+              "columns or the sample sheet changed). Run steps 02 to 08 again, or restore the earlier chunk settings.",
+              call. = FALSE)
+    }
+  }
+
+  # replicate groups of this chunk that have no pair left, because the other samples were removed
+  # by the sample QC
+  sizes    <- table(key[in_chunk])
+  no_pair  <- setdiff(names(sizes)[sizes > 1], res$replicate_group)
+  if (length(no_pair)) {
+    message("  ", length(no_pair), " replicate group(s) have fewer than 2 samples left in the BMIQ betas ",
+            "(removed by sample QC, or see the warning about the chunk assignment): ",
+            paste(utils::head(no_pair, 5), collapse = ", "), if (length(no_pair) > 5) ", ...")
+  }
+  # a replicate group with samples in another chunk: the pairs between chunks cannot be calculated
+  split_groups <- unique(key[!in_chunk & !is.na(key) & key %in% key[in_chunk]])
+  if (length(split_groups)) {
+    warning("Replicate group(s) with samples in more than one chunk: ",
+            paste(utils::head(split_groups, 5), collapse = ", "),
+            ". Pairs between chunks are not calculated. Run step 01 again (with replicates switched on) ",
+            "to keep the replicates in the same chunk.", call. = FALSE)
+  }
+
+  file <- study_file(config, "BMIQ_replicate_correlations", chunk = chunk, ext = "csv")
+  utils::write.csv(res, file, row.names = FALSE)
+  invisible(file)
+}
+
+# The summary of the correlations of all pairs (columns metric and value), as in the report and in
+# the summary CSV file in FAST_qc_output
+replicate_correlation_summary <- function(results) {
+  r  <- results$correlation
+  ok <- r[is.finite(r)]
+  data.frame(
+    metric = c("n_pairs", "mean_correlation", "median_correlation", "min_correlation"),
+    value  = c(nrow(results),
+               if (length(ok)) mean(ok) else NA_real_,
+               if (length(ok)) stats::median(ok) else NA_real_,
+               if (length(ok)) min(ok) else NA_real_),
+    stringsAsFactors = FALSE
+  )
+}
+
+# The numbers for the report: the summary as a two-column table (Metric, Value; correlations with
+# 4 decimals), the number of replicate groups, the threshold, and the number of pairs above it
+# (a pair without a correlation counts as not above it)
+replicate_report_numbers <- function(results, threshold) {
+  s     <- replicate_correlation_summary(results)
+  shown <- ifelse(is.na(s$value), "NA", sprintf("%.4f", s$value))
+  shown[1] <- format(s$value[1], scientific = FALSE, trim = TRUE)
+  n_above <- sum(results$correlation > threshold, na.rm = TRUE)
+  list(summary = data.frame(Metric = s$metric, Value = shown, stringsAsFactors = FALSE),
+       n_groups = length(unique(results$replicate_group)),
+       threshold = threshold, n_above = n_above, n_below = nrow(results) - n_above,
+       n_pairs = nrow(results), min_r = s$value[s$metric == "min_correlation"])
+}
+
+# The plot of the correlations: one point per pair of replicates, ordered by the correlation, with a
+# dashed line at the threshold (FAST_QC: replicate_correlation_threshold, default 0.9). The colours are those of
+# the sample status in the report: pairs above the threshold are blue (passed), the others dark red
+# (flagged; nothing is removed because of it). Saved as a figure; the report uses it too.
+plot_replicate_correlations <- function(config, chunks, suffix = "") {
+  require_package("ggplot2")
+  library(ggplot2)
+
+  files <- vapply(chunks, function(k) study_file(config, "BMIQ_replicate_correlations", chunk = k, ext = "csv"),
+                  character(1))
+  files <- files[file.exists(files)]
+  if (!length(files)) {
+    message("Replicate correlation plot skipped: no data found")
+    return(invisible(list()))
+  }
+  d <- do.call(rbind, lapply(files, utils::read.csv, stringsAsFactors = FALSE,
+                             colClasses = c(replicate_group = "character", sample_1 = "character",
+                                            sample_2 = "character", correlation = "numeric")))
+  d <- d[is.finite(d$correlation), , drop = FALSE]
+  if (!nrow(d)) {
+    message("Replicate correlation plot skipped: there is no pair of replicates")
+    return(invisible(list()))
+  }
+
+  threshold <- replicate_settings(config)$threshold
+  d <- d[order(d$correlation), , drop = FALSE]
+  d$pair   <- seq_len(nrow(d))
+  d$status <- factor(ifelse(d$correlation > threshold, "above", "below"), levels = c("above", "below"))
+  n_above  <- sum(d$status == "above")
+  n_below  <- sum(d$status == "below")
+  labels   <- c(above = sprintf("above the threshold: %d pair(s)", n_above),
+                below = sprintf("at or below the threshold: %d pair(s)", n_below))
+  colours  <- c(above = RP_STATUS[["passed"]], below = RP_FAIL)
+  low      <- min(d$correlation, threshold)
+
+  p <- ggplot(d, aes(pair, correlation)) +
+    geom_hline(yintercept = threshold, linetype = "dashed", colour = "grey40", linewidth = 0.4) +
+    geom_point(aes(colour = status), size = 2.4, show.legend = TRUE) +
+    scale_colour_manual(values = colours, labels = labels, drop = FALSE, name = NULL) +
+    coord_cartesian(ylim = c(low - 0.02, 1.005)) +
+    labs(title = "Correlation between replicates (BMIQ betas)",
+         subtitle = sprintf("%d pair(s) in %d replicate group(s); Pearson correlation over all probes; dashed line: r = %s",
+                            nrow(d), length(unique(d$replicate_group)), format(threshold)),
+         x = "Pairs of replicates, ordered by correlation", y = "Pearson correlation (r)") +
+    theme_pub() +
+    theme(axis.text.x = element_blank(), axis.ticks.x = element_blank())
+
+  ggsave(qc_output_file(config, "replicate_correlations", suffix, "pdf"), p, width = 7.2, height = 4.2)
+  list(replicate_correlations = list(plot = p, width = 7.2, height = 4.2))
 }
 
 # ---------- 1. FRAMINGHAMPACE (BMIQ betas) ------------------------------------
@@ -583,6 +875,10 @@ run_downstream_summary <- function(config, chunks, suffix = "") {
   if (isTRUE(opts$merge %||% TRUE)) {
     res <- run_safely("Merge of downstream outputs", merge_downstream_outputs(config, chunks, suffix))
   }
+  # the probe QC pass rate, bead count and detection p-value checks (R/qc_acceptance.R): used by the
+  # tables, the plots and the run checks of the report
+  acc <- run_safely("QC acceptance checks (probe pass rate, bead count, detection p-value)",
+                    qc_acceptance_checks(config, chunks))
   figs <- list()   # the plots are also used in the report
   if (!isFALSE(opts$plots)) {
     if (!is.null(res)) {
@@ -593,10 +889,29 @@ run_downstream_summary <- function(config, chunks, suffix = "") {
     f <- run_safely("Beta and M value distribution plots", plot_value_distributions(config, chunks, suffix))
     if (is.list(f)) figs <- c(figs, f)
   }
+  # the plots of FAST QC (they have their own `plots` setting in FAST_QC, and need FAST_QC: enabled: true):
+  # the correlations between replicates (only when replicates are on), read from the per-chunk files ...
+  if (replicates_enabled(config) && fast_qc_plot_wanted(config, "replicate_correlations")) {
+    f <- run_safely("Replicate correlation plot", plot_replicate_correlations(config, chunks, suffix))
+    if (is.list(f)) figs <- c(figs, f)
+  }
+  # ... and the probe QC pass rate, bead count, detection p-value and control-probe PCs
+  f <- run_safely("QC acceptance plots", plot_qc_acceptance(config, chunks, suffix, checks = acc))
+  if (is.list(f)) figs <- c(figs, f)
   # the sample QC tables of all chunks, in Derived_Variables (R/derived_variables.R)
   run_safely("Sample QC tables (all chunks)", export_qc_tables(config, chunks, suffix))
   # the control-probe PCA scores, in Derived_Variables (R/derived_variables.R)
   run_safely("Control-probe PCA scores", export_control_pca_scores(config, chunks, suffix))
+  # the tables of the probe QC pass rate, bead count and detection p-value checks, in FAST_qc_output (R/qc_acceptance.R)
+  run_safely("QC acceptance tables (all chunks)", export_qc_acceptance(config, chunks, suffix, checks = acc))
+  # the dip test of the BMIQ betas, in FAST_qc_output (part of FAST QC: switch off with FAST_QC: enabled: false)
+  if (dip_test_enabled(config)) {
+    run_safely("BMIQ dip test table (all chunks)", export_dip_test(config, chunks, suffix))
+  }
+  # the correlations between replicates, in FAST_qc_output (part of FAST QC; they also need replicates: enabled: true)
+  if (replicates_enabled(config)) {
+    run_safely("BMIQ replicate correlation table (all chunks)", export_replicate_correlations(config, chunks, suffix))
+  }
   # the BMIQ beta and M value matrices, in Derived_Variables; switch off with bmiq_downstream: derived_matrices: false
   if (isTRUE(opts$derived_matrices %||% TRUE)) {
     run_safely("BMIQ beta and M value matrices (all chunks)", export_bmiq_matrices(config, chunks, suffix))
@@ -605,6 +920,9 @@ run_downstream_summary <- function(config, chunks, suffix = "") {
   if (isTRUE(opts$report %||% TRUE)) {
     nums <- run_safely("Report numbers", collect_report_numbers(config, chunks))
     if (!is.null(nums)) {
+      # the run checks (nums$run_checks, see compute_run_checks() in R/report.R): the table in
+      # FAST_qc_output, and the status in the log. A failed check gives a warning.
+      run_safely("Run checks", export_run_checks(config, nums, suffix))
       run_safely("Methods summary (text file)", write_methods_summary(config, nums, chunks, suffix))
       run_safely("PDF report", write_report_pdf(config, nums, chunks, suffix, figs))
     }
@@ -617,7 +935,15 @@ run_bmiq_downstream <- function(config) {
   opts     <- config$bmiq_downstream %||% list()
   chunks   <- get_chunks_to_run(config)
   n_chunks <- as.integer(config$chunking$n_chunks %||% 1)
-  
+  replicate_settings(config)   # stops at once if the replicate settings are not valid
+  if (fast_qc_enabled(config)) {   # (also stops if the FAST_QC setting is not valid)
+    dip_p_threshold(config)    # the same for the dip test
+    dip_min_percent(config)    # and its run check
+    qc_check_settings(config)  # and for the probe pass rate, bead count, detection p-value and control-probe PC settings
+  } else {
+    message("FAST QC is switched off (FAST_QC: enabled: false): no run checks, dip test or replicate correlations, no FAST QC RUN STATUS, no check pages in the report and no FAST_qc_output folder.")
+  }
+
   # one chunk selected out of several: its outputs and plots carry a _chunkN suffix
   suffix <- if (length(chunks) < n_chunks) paste0("_chunk", paste(chunks, collapse = "-")) else ""
   if (nzchar(suffix)) {
@@ -629,6 +955,12 @@ run_bmiq_downstream <- function(config) {
   for (chunk in chunks) {
     message("BMIQ downstream for chunk ", chunk)
     run_safely(paste0("M values (chunk ", chunk, ")"), calculate_m_values(config, chunk))
+    if (dip_test_enabled(config)) {
+      run_safely(paste0("Dip test (chunk ", chunk, ")"), calculate_dip_test(config, chunk))
+    }
+    if (replicates_enabled(config)) {
+      run_safely(paste0("Replicate correlations (chunk ", chunk, ")"), calculate_replicate_correlations(config, chunk))
+    }
     if (isTRUE(opts$framinghampace)) {
       run_safely(paste0("FraminghamPACE (chunk ", chunk, ")"), run_framinghampace_bmiq(config, chunk))
     }

@@ -114,6 +114,66 @@ load_and_validate_manifest <- function(config) {
             ". Every sample should have one.", call. = FALSE)
   }
   
+  check_replicate_groups(manifest, config)
+
   manifest$sample_id <- make.unique(as.character(manifest[[ss$sample_id_col]]))
   manifest
+}
+
+# ---- Replicates (optional) ---------------------------------------------------------------
+# Some studies include replicates: the same sample measured more than once. With
+# `replicates: enabled: true` in the config, step 09 correlates the BMIQ betas of every pair of
+# replicates. The replicates are marked in the sample sheet: samples that are replicates of each
+# other have the same value in the column `Replicate_Group` (or in the columns listed in
+# `replicates: group_cols`, all of which must match). A sample that is not replicated has an
+# empty value.
+# `FAST_QC: replicate_correlation_threshold` (default 0.9; an older config can have it in `replicates:
+# correlation_threshold`): a pair of replicates with a Pearson correlation above it passes (blue in the plot);
+# the others are flagged (dark red). Nothing is removed because of it.
+replicate_settings <- function(config) {
+  opts      <- config$replicates %||% list()
+  enabled   <- isTRUE(opts$enabled)
+  threshold <- suppressWarnings(as.numeric(fast_qc_value(config, "replicate_correlation_threshold", opts$correlation_threshold, 0.9)))
+  if (enabled && (length(threshold) != 1 || is.na(threshold) || threshold <= 0 || threshold >= 1)) {
+    stop("FAST_QC: replicate_correlation_threshold must be a number between 0 and 1", call. = FALSE)
+  }
+  list(
+    enabled    = enabled,
+    group_cols = as.character(unlist(opts$group_cols %||% "Replicate_Group")),
+    threshold  = threshold
+  )
+}
+
+# One label per sample: the value(s) of the replicate column(s), pasted together. NA for a sample
+# with an empty value in any of these columns (a sample that has no replicates).
+replicate_group_key <- function(manifest, group_cols) {
+  missing_cols <- setdiff(group_cols, colnames(manifest))
+  if (length(missing_cols)) {
+    stop("Replicate column(s) missing from the sample sheet: ", paste(missing_cols, collapse = ", "),
+         ". Add the column(s), or set replicates: enabled to false in the config.", call. = FALSE)
+  }
+  values <- lapply(group_cols, function(col) trimws(as.character(manifest[[col]])))
+  blank  <- Reduce(`|`, lapply(values, function(v) is.na(v) | !nzchar(v)))
+  key    <- do.call(paste, c(values, sep = "||"))
+  key[blank] <- NA_character_
+  key
+}
+
+# Checks the replicate columns (only when replicates are switched on) and reports the groups
+check_replicate_groups <- function(manifest, config) {
+  rs <- replicate_settings(config)
+  if (!rs$enabled) return(invisible(NULL))
+
+  key   <- replicate_group_key(manifest, rs$group_cols)   # stops if a column is missing
+  sizes <- table(key)
+  cols  <- paste(rs$group_cols, collapse = " + ")
+  if (!any(sizes > 1)) {
+    warning("replicates: enabled is true, but no replicate group in the sample sheet column(s) ", cols,
+            " has more than one sample, so no replicate correlations can be calculated.", call. = FALSE)
+    return(invisible(NULL))
+  }
+  message("Replicates (", cols, "): ", sum(sizes > 1), " group(s) with more than one sample (",
+          sum(sizes[sizes > 1]), " samples), ", sum(sizes == 1), " group(s) with a single sample, ",
+          sum(is.na(key)), " sample(s) without a replicate group")
+  invisible(NULL)
 }

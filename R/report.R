@@ -8,7 +8,7 @@
 # collect_report_numbers() returns the numbers as a list of tables;
 # write_methods_summary() writes them as a plain text file:
 #   <study_name>_methods_summary.txt   (<study_name>_methods_summary_chunkN.txt for one chunk)
-# in the data folder, and the PDF report
+# in data/09_bmiq_downstream, and the PDF report
 #   <study_name>_report.pdf            (<study_name>_report_chunkN.pdf for one chunk)
 # in the Derived_Variables folder (see R/derived_variables.R).
 
@@ -186,7 +186,25 @@ collect_report_numbers <- function(config, chunks) {
     fs <- fs[file.exists(fs)]
     if (length(fs)) do.call(rbind, lapply(fs, read_table_chr)) else NULL
   }, error = function(e) NULL)
-  pca_file <- study_file(config, "control_probe_pca_scores_all_chunks", ext = "csv")
+  # ---- dip test of the BMIQ betas (saved by step 09, one file per chunk) ----
+  dip <- tryCatch({
+    if (!dip_test_enabled(config)) stop("the dip test is not switched on")
+    fs <- vapply(chunks, function(k) study_file(config, "BMIQ_dip_test", chunk = k, ext = "csv"), character(1))
+    fs <- fs[file.exists(fs)]
+    if (length(fs)) dip_test_summary(do.call(rbind, lapply(fs, read_table_chr))) else NULL
+  }, error = function(e) NULL)
+  # ---- correlations between replicates (only when switched on; saved by step 09, one file per chunk) ----
+  replicates <- tryCatch({
+    if (!replicates_enabled(config)) stop("replicates are not switched on")
+    fs <- vapply(chunks, function(k) study_file(config, "BMIQ_replicate_correlations", chunk = k, ext = "csv"), character(1))
+    fs <- fs[file.exists(fs)]
+    if (length(fs)) {
+      replicate_report_numbers(do.call(rbind, lapply(fs, read_table_chr)), replicate_settings(config)$threshold)
+    } else NULL
+  }, error = function(e) NULL)
+  # ---- probe QC pass rate, bead count and detection p-value (R/qc_acceptance.R; NULL for a check that could not be made) ----
+  acceptance <- qc_acceptance_checks(config, chunks)
+  pca_file <-study_file(config, "control_probe_pca_scores_all_chunks", ext = "csv")
   pca <- if (file.exists(pca_file)) tryCatch(read_table_chr(pca_file), error = function(e) NULL) else NULL
   
   # ---- probes removed in all chunks, each counted once ----
@@ -237,7 +255,24 @@ collect_report_numbers <- function(config, chunks) {
   add_setting("Downstream modules", "SystemsAge", yn(nd$systems_age))
   add_setting("Downstream modules", "DunedinPACE", yn(nd$dunedinpace))
   add_setting("Downstream modules", "FraminghamPACE (on BMIQ betas)", yn((config$bmiq_downstream %||% list())$framinghampace))
-  settings <- as.data.frame(do.call(rbind, st), stringsAsFactors = FALSE)
+  add_setting("Downstream modules", "Dip test of unimodality (BMIQ betas)",
+              if (dip_test_enabled(config))
+                paste0("yes, p < ", tryCatch(dip_p_threshold(config), error = function(e) 0.05)) else "no")
+  rs <- replicate_settings(config)
+  add_setting("Downstream modules", "Correlation between replicates (BMIQ betas)",
+              if (replicates_enabled(config)) paste0("yes, sample sheet column(s): ", paste(rs$group_cols, collapse = " + "),
+                                     "; threshold r > ", rs$threshold) else "no")
+  add_setting("Run checks", "FAST QC", if (fast_qc_enabled(config)) "yes" else "no")
+  qs <- if (fast_qc_enabled(config)) tryCatch(qc_check_settings(config), error = function(e) NULL)
+  if (!is.null(qs)) {
+    add_setting("Run checks", "Probe QC pass rate", paste0(">= ", qs$probe_min_percent, "% (all chunks together)"))
+    add_setting("Run checks", "Bead count", paste0("mean bead count >= ", qs$bead_min, " in >= ", qs$bead_min_percent, "% of the samples"))
+    add_setting("Run checks", "Detection p-value", paste0("average detection p < ", qs$det_max, " in >= ", qs$det_min_percent, "% of the samples"))
+    add_setting("Run checks", "Control-probe PCs (information only)", paste0("PCs to reach >= ", qs$pca_percent, "% of the variance"))
+    add_setting("Run checks", "Non-unimodality",paste0("p < ", tryCatch(dip_p_threshold(config), error = function(e) 0.05),
+                                                         " in >= ", tryCatch(dip_min_percent(config), error = function(e) 95), "% of the samples"))
+  }
+  settings <-as.data.frame(do.call(rbind, st), stringsAsFactors = FALSE)
   
   # ---- software ----
   pkgs <- c("minfi", "wateRmelon", "ewastools", "RPMM", "methylCIPHER", "DunedinPACE", "FraminghamPACE",
@@ -245,7 +280,7 @@ collect_report_numbers <- function(config, chunks) {
             "IlluminaHumanMethylationEPICv2manifest", "IlluminaHumanMethylationEPICv2anno.20a1.hg38",
             "IlluminaHumanMethylationEPICmanifest", "IlluminaHumanMethylationEPICanno.ilm10b4.hg19",
             "IlluminaHumanMethylation450kmanifest", "IlluminaHumanMethylation450kanno.ilmn12.hg19",
-            "ggplot2")
+            "diptest", "ggplot2")
   versions <- vapply(pkgs, function(p) {
     tryCatch(as.character(utils::packageVersion(p)), error = function(e) NA_character_)
   }, character(1))
@@ -259,9 +294,136 @@ collect_report_numbers <- function(config, chunks) {
        metrics = metrics, removed = removed_tbl, flagged = flagged_tbl,
        probes = probes, probe_tables = probe_tables, probes_differ = probes_differ,
        settings = settings, software = software, qc = qc, pca = pca, name_col = name_col,
-       id_col = config$sample_sheet$sample_id_col %||% "IDATid", framingham = fram,
-       probe_unique = probe_unique,
+       id_col = config$sample_sheet$sample_id_col %||% "IDATid", framingham = fram, dip = dip,
+       replicates = replicates, probe_unique = probe_unique,
+       acceptance = acceptance,
+       run_checks = if (!fast_qc_enabled(config)) NULL else tryCatch(compute_run_checks(config, dip, replicates, acceptance), error = function(e) {
+         warning("The run checks could not be made: ", conditionMessage(e), call. = FALSE)
+         NULL
+       }),
        n_chunks_run = length(chunks), n_chunks_all = as.integer(config$chunking$n_chunks %||% 1))
+}
+
+# ---- run checks ----
+# The checks that decide if the run is PASSED or FAILED. They are shown on page 1 of the report (a table
+# with a sign for each check, and a warning if one failed), in the methods summary and in
+# FAST_qc_output/<study>_run_checks.csv.
+# Each check has a status: PASSED, FAILED, NOT RUN (no results to check) or INFO (a number
+# that is shown but does not decide anything). The run is FAILED if at least one check FAILED.
+# To add a check, add one more add_check() call below (and its report section to page_order at the end):
+#   check   = short name, rule = what is expected, result = what was found, status = PASSED/FAILED/NOT RUN/INFO,
+#   reason  = why it failed (only used for FAILED), section = the name of the report page that shows it.
+compute_run_checks <- function(config, dip, replicates, acceptance = NULL) {
+  rows <- list()
+  add_check <- function(check, rule, result, status, reason = "", section = "") {
+    rows[[length(rows) + 1]] <<- data.frame(check = check, rule = rule, result = result, status = status,
+                                            reason = reason, section = section, stringsAsFactors = FALSE)
+  }
+  qs <- qc_check_settings(config)
+
+  # 1. probe QC pass rate: at least probe_pass_rate_min_percent for all chunks together, i.e. of the probes
+  # after the exclusions, the probes that are kept in every chunk (R/qc_acceptance.R)
+  pc   <- acceptance$probes
+  name <- "Probe QC pass rate"
+  rule <- paste0("pass rate >= ", format(qs$probe_min_percent), "% after SNP, cross-reactive and XY exclusion (all chunks)")
+  if (is.null(pc)) {
+    add_check(name, rule, "no probe filtering tables", "NOT RUN", section = "Probe QC pass rate")
+  } else {
+    tot <- pc$total
+    add_check(name, rule, sprintf("%.1f%% (%s of %s probes)", pc$pass_rate, rp_fmt(tot$probes_kept),
+                                  rp_fmt(tot$probes_after_exclusions)),
+              if (pc$passed) "PASSED" else "FAILED",
+              reason = if (pc$passed) "" else sprintf(
+                "the probe QC pass rate of all chunks is %.1f%%, below %s%% (%s of %s probes are kept in every chunk, after the SNP, cross-reactive and XY exclusion)",
+                pc$pass_rate, format(qs$probe_min_percent), rp_fmt(tot$probes_kept), rp_fmt(tot$probes_after_exclusions)),
+              section = "Probe QC pass rate")
+  }
+
+  # 2. bead count: mean bead count >= bead_count_min in at least bead_count_min_percent of the samples
+  bc   <- acceptance$bead
+  name <- "Bead count"
+  rule <- paste0("mean bead count >= ", format(qs$bead_min), " in >= ", format(qs$bead_min_percent), "% of the samples")
+  if (is.null(bc)) {
+    add_check(name, rule, "no QC metrics found", "NOT RUN", section = "Sample QC checks")
+  } else {
+    add_check(name, rule, sprintf("%.1f%% (%d of %d samples)", bc$percent, bc$n_ok, bc$n_tested),
+              if (bc$passed) "PASSED" else "FAILED",
+              reason = if (bc$passed) "" else sprintf(
+                "only %.1f%% of the samples (%d of %d) have a mean bead count >= %s; at least %s%% are expected",
+                bc$percent, bc$n_ok, bc$n_tested, format(qs$bead_min), format(qs$bead_min_percent)),
+              section = "Sample QC checks")
+  }
+
+  # 3. detection p-value: average detection p-value < detection_p_max in at least detection_p_min_percent of the samples
+  dc   <- acceptance$detection
+  name <- "Detection p-value"
+  rule <- paste0("average detection p < ", format(qs$det_max), " in >= ", format(qs$det_min_percent), "% of the samples")
+  if (is.null(dc)) {
+    add_check(name, rule, "no QC metrics found", "NOT RUN", section = "Sample QC checks")
+  } else {
+    add_check(name, rule, sprintf("%.1f%% (%d of %d samples)", dc$percent, dc$n_ok, dc$n_tested),
+              if (dc$passed) "PASSED" else "FAILED",
+              reason = if (dc$passed) "" else sprintf(
+                "only %.1f%% of the samples (%d of %d) have an average detection p-value < %s; at least %s%% are expected",
+                dc$percent, dc$n_ok, dc$n_tested, format(qs$det_max), format(qs$det_min_percent)),
+              section = "Sample QC checks")
+  }
+
+  # 4. non-unimodality: p < dip_p_threshold for at least dip_min_percent of the samples
+  p_thr  <- tryCatch(dip_p_threshold(config), error = function(e) 0.05)
+  min_pc <- tryCatch(dip_min_percent(config), error = function(e) 95)
+  rule   <- paste0("p < ", p_thr, " for at least ", min_pc, "% of the samples")
+  name   <- "Non-unimodality of the sample beta distributions"
+  if (is.null(dip) || !isTRUE(dip$n_tested > 0)) {
+    add_check(name, rule, "no dip test results", "NOT RUN", section = "Normalization")
+  } else {
+    ok <- dip$percent >= min_pc
+    add_check(name, rule,
+              sprintf("%.1f%% (%d of %d samples)", dip$percent, dip$n_non, dip$n_tested),
+              if (ok) "PASSED" else "FAILED",
+              reason = if (ok) "" else sprintf(
+                "only %.1f%% of the samples (%d of %d) have a non-unimodal BMIQ beta distribution (dip test p < %s); at least %s%% are expected",
+                dip$percent, dip$n_non, dip$n_tested, p_thr, min_pc),
+              section = "Normalization")
+  }
+
+  # 5. replicates: every pair of replicates has a Pearson correlation above the threshold
+  rs   <- replicate_settings(config)
+  rule <- paste0("every replicate pair has Pearson r > ", rs$threshold)
+  name <- "Correlation between replicates (BMIQ betas)"
+  # no replicates is a failed check, not a skipped one: the run goes on to the end, and the report says that the
+  # replicates are missing
+  if (!replicates_enabled(config)) {
+    add_check(name, rule, "no replicates", "FAILED",
+              reason = "no replicates were checked: replicates: enabled is false, so the study has no replicate samples (to check them, mark the replicates in the sample sheet and set replicates: enabled: true)",
+              section = "Replicates")
+  } else if (is.null(replicates) || !isTRUE(replicates$n_pairs > 0)) {
+    add_check(name, rule, "no replicate pairs", "FAILED",
+              reason = "no replicate correlations were calculated: no pair of replicates was found in the sample sheet (or the calculation failed: see the log)",
+              section = "Replicates")
+  } else {
+    ok <- replicates$n_below == 0
+    add_check(name, rule,
+              sprintf("lowest r = %s; %d of %d pairs above", if (is.na(replicates$min_r)) "NA" else sprintf("%.4f", replicates$min_r),
+                      replicates$n_above, replicates$n_pairs),
+              if (ok) "PASSED" else "FAILED",
+              reason = if (ok) "" else sprintf(
+                "%d of %d replicate pair(s) have a Pearson correlation of %s or lower (lowest: r = %s)",
+                replicates$n_below, replicates$n_pairs, rs$threshold,
+                if (is.na(replicates$min_r)) "NA" else sprintf("%.4f", replicates$min_r)),
+              section = "Replicates")
+  }
+
+  # (the control-probe PCs are information only: they have their own report page, but no row here)
+
+  checks <- do.call(rbind, rows)
+  # the checks in the order of the report pages that show them (page 1 sorts them again by the real page numbers)
+  page_order <- c("Sample QC checks", "Probe QC pass rate", "Normalization", "Replicates")
+  checks <- checks[order(match(checks$section, page_order), seq_len(nrow(checks))), , drop = FALSE]
+  rownames(checks) <- NULL
+  # INFO checks never change the status of the run
+  status <- if (any(checks$status == "FAILED")) "FAILED" else if (any(checks$status == "PASSED")) "PASSED" else "NOT CHECKED"
+  list(checks = checks, status = status)
 }
 
 # "EPICv2" instead of "epicv2" (falls back to the stored value)
@@ -322,7 +484,21 @@ format_methods_summary <- function(config, nums, chunks) {
     add("Only chunk(s) ", paste(chunks, collapse = ", "), " of ", nums$n_chunks_all,
         " were included: the numbers cover these chunks only.")
   }
-  
+
+  # ---- run checks ----
+  rc <- nums$run_checks
+  if (!is.null(rc)) {
+    add("")
+    add("FAST QC RUN STATUS: ", rc$status)
+    ck <- rc$checks
+    for (i in seq_len(nrow(ck))) {
+      add("   [", ck$status[i], "] ", ck$check[i])
+      add("       rule: ", ck$rule[i])
+      add("       result: ", ck$result[i])
+      if (ck$status[i] == "FAILED") add("       why it failed: ", ck$reason[i], " (report section: ", ck$section[i], ")")
+    }
+  }
+
   # ---- samples ----
   total <- nums$overview[nums$overview$chunk == "all", ]
   add("")
@@ -468,7 +644,7 @@ format_methods_summary <- function(config, nums, chunks) {
 
 write_methods_summary <- function(config, nums, chunks, suffix = "") {
   lines <- format_methods_summary(config, nums, chunks)
-  file  <- file.path(config$paths$output_data, paste0(study_prefix(config), "methods_summary", suffix, ".txt"))
+  file  <- file.path(step_data_dir(config, "methods_summary"), paste0(study_prefix(config), "methods_summary", suffix, ".txt"))
   writeLines(lines, file)
   message("Methods summary written: ", file)
   invisible(file)
@@ -483,10 +659,13 @@ PIPELINE_URL <- "https://github.com/CPRyan/GCC-DNAm-preprocessing-pipeline"
 RP <- list(navy = "#16324F", blue = "#1F4E79", teal = "#1B998B", light = "#EEF3F8",
            dark = "#1F2933", grey = "#6B7280", red = "#C8553D", orange = "#E09F3E")
 RP_STATUS <- c(passed = "#2F6B9A", flagged = "#E09F3E", removed = "#C8553D")   # colours of the sample status
+RP_FAIL   <- "#8B1A1A"   # dark red: the samples, probes or pairs that do not meet the rule of a run check (plots of the checks)
 RP_W  <- 8.27    # page width in inches (A4 portrait)
 RP_H  <- 11.69   # page height in inches
 RP_X0 <- 0.07    # left and right margins, as a fraction of the page width
 RP_X1 <- 0.93
+RP_CONTENTS_WIDTH <- 2.5   # width of the Contents block on page 1, in inches
+RP_STATUS_COL <- "FAST QC status"   # the heading of the PASSED / FAILED column in the tables of the check pages
 
 rp_fmt <- function(x) format(x, big.mark = ",", trim = TRUE)
 
@@ -575,9 +754,12 @@ rp_cards <- function(cards, y, height = 0.085) {
 
 # A table with a coloured header and light rows. Columns named in `wrap` are wrapped at that
 # many characters (they are narrowed further if the table is wider than the page). At most
-# max_rows rows are drawn. Returns the new y.
+# max_rows rows are drawn. badge = list(col = "Status", colours = c(PASSED = "#2F6B9A", ...)) draws the
+# values of that column as white text on a coloured label (values without a colour stay plain text).
+# fill = TRUE makes the table as wide as the space between x0 and x1 (the columns keep their proportions).
+# Returns the new y.
 rp_table <- function(df, y, fontsize = 8, align = NULL, wrap = NULL, max_rows = 30, empty = "none",
-                     more_note = "see the tables in the data folder", x0 = RP_X0, x1 = RP_X1) {
+                     more_note = "see the tables in the data folder", x0 = RP_X0, x1 = RP_X1, badge = NULL, fill = FALSE) {
   if (!nrow(df)) return(rp_lines(empty, y, fontsize + 0.5))
   more <- 0L
   if (nrow(df) > max_rows) {
@@ -615,7 +797,8 @@ rp_table <- function(df, y, fontsize = 8, align = NULL, wrap = NULL, max_rows = 
     if (wrap_n[j] <= 14) break
     wrap_n[j] <- floor(wrap_n[j] * 0.85)
   }
-  if (sum(widths) > avail) widths <- widths * avail / sum(widths)
+  # fill = TRUE: the table is as wide as the space (x0 to x1), the columns keep their proportions
+  if (fill || sum(widths) > avail) widths <- widths * avail / sum(widths)
   x_edge <- x0 + c(0, cumsum(widths)) / RP_W
   table_w <- sum(widths) / RP_W
   text_x  <- function(j) if (align[j] == "r") x_edge[j + 1] - pad / RP_W else x_edge[j] + pad / RP_W
@@ -638,6 +821,18 @@ rp_table <- function(df, y, fontsize = 8, align = NULL, wrap = NULL, max_rows = 
                       gp = grid::gpar(fill = RP$light, col = NA))
     }
     for (j in seq_len(nc)) {
+      value <- df[[j]][i]
+      if (!is.null(badge) && colnames(df)[j] == badge$col && value %in% names(badge$colours)) {
+        # a coloured label with the value in white (on the first line of the row)
+        u  <- fontsize / 72 / RP_H                          # one point size, as a fraction of the page height
+        bw <- rp_text_width(value, fontsize, "bold") + 0.10  # inches
+        bx <- if (align[j] == "r") text_x(j) - (bw - 0.05) / RP_W else text_x(j) - 0.05 / RP_W
+        grid::grid.roundrect(x = bx, y = y - 0.26 * u, width = bw / RP_W, height = 1.1 * u,
+                             just = c("left", "top"), gp = grid::gpar(fill = badge$colours[[value]], col = NA))
+        grid::grid.text(value, x = text_x(j), y = y - vpad, just = c(text_h(j), "top"),
+                        gp = grid::gpar(fontsize = fontsize, fontface = "bold", col = "white"))
+        next
+      }
       for (k in seq_along(cells[[j]][[i]])) {
         grid::grid.text(cells[[j]][[i]][k], x = text_x(j), y = y - vpad - (k - 1) * lh,
                         just = c(text_h(j), "top"), gp = grid::gpar(fontsize = fontsize, col = RP$dark))
@@ -700,14 +895,151 @@ rp_format_duration <- function(minutes) {
   if (h > 0) sprintf("%d h %02d min", h, m) else sprintf("%d min", m)
 }
 
+# ---- run status (page 1) ----
+# The page number of a report section (from the contents table), or NA
+rp_section_page <- function(section, toc) {
+  p <- if (!is.null(toc)) toc$Page[match(section, toc$Section)] else NA
+  if (length(p) == 1) p else NA
+}
+
+# The run checks in the order of the pages that show them (checks without a page last; the order of
+# checks on the same page does not change)
+rp_order_by_page <- function(ck, toc) {
+  if (is.null(ck) || !nrow(ck)) return(ck)
+  pg <- vapply(ck$section, function(s) as.numeric(rp_section_page(s, toc)), numeric(1), USE.NAMES = FALSE)
+  ck[order(pg, seq_len(nrow(ck)), na.last = TRUE), , drop = FALSE]
+}
+
+# The colours of the run status and of the checks: PASSED is the green of the stripe under the page
+# header, FAILED the red of the removed samples, grey if not run
+rp_check_colours <- function() {
+  c(PASSED = RP$teal, FAILED = RP_STATUS[["removed"]], `NOT RUN` = RP$grey, INFO = RP$blue)
+}
+
+# The status (PASSED / FAILED / NOT RUN) of one run check, found by the start of its name; NA if the run checks
+# are not available
+rp_check_status <- function(nums, prefix) {
+  rc <- nums$run_checks
+  if (is.null(rc)) return(NA_character_)
+  st <- rc$checks$status[startsWith(rc$checks$check, prefix)]
+  if (length(st) == 1) st else NA_character_
+}
+
+# Adds the column "FAST QC status" to a table of a check page: the status in the rows where `rows` is TRUE (the row
+# the check is decided on), empty in the others. Without a status the table is not changed.
+rp_add_status_col <- function(df, rows, status) {
+  if (length(status) != 1 || is.na(status)) return(df)
+  df[[RP_STATUS_COL]] <- ifelse(rows, status, "")
+  df
+}
+
+# Banner under the title: FAST QC RUN STATUS: PASSED or FAILED. If the run failed, it says which check failed, why,
+# and on which page of the report the check is shown. Returns the new y.
+rp_run_status_banner <- function(nums, toc, y) {
+  rc <- nums$run_checks
+  if (is.null(rc)) return(y)
+  ck  <- rc$checks
+  cols <- rp_check_colours()
+  col  <- if (rc$status %in% names(cols)) cols[[rc$status]] else RP$grey
+  lines <- if (rc$status == "FAILED") {
+    f <- ck[ck$status == "FAILED", , drop = FALSE]
+    # at most 3 failed checks are explained here (the page has no room for more); all are in the table below
+    shown  <- seq_len(min(nrow(f), 3))
+    pieces <- lapply(shown, function(i) {
+      pg <- rp_section_page(f$section[i], toc)
+      strwrap(paste0("- ", f$check[i], ": ", f$reason[i], ".",
+                     if (!is.na(pg)) paste0(" See page ", pg, " (", f$section[i], ") of this report.")),
+              width = 100, exdent = 2)
+    })
+    c(paste0("Warning: ", nrow(f), " of the run checks failed, so the results of this run need to be checked:"),
+      unlist(pieces),
+      if (nrow(f) > 3) paste0("... and ", nrow(f) - 3, " more failed check(s): see the list of run checks below."))
+  } else if (rc$status == "PASSED") {
+    paste0(sum(ck$status == "PASSED"), " run check(s) passed",
+           if (any(ck$status == "NOT RUN")) paste0(", ", sum(ck$status == "NOT RUN"), " not run"), " (see the list below).")
+  } else {
+    "None of the run checks could be done (see the list below)."
+  }
+  # the rule, in every state of the box: on the same line as the sentence when there is only one short
+  # line (passed, or nothing checked), on its own line below the list of failed checks otherwise
+  rule_note <- "The run is FAILED if at least one run check fails."
+  if (rc$status == "FAILED") lines <- c(lines, rule_note) else lines <- paste(lines, rule_note)
+  lh <- 8.5 * 1.5 / 72 / RP_H
+  h  <- 0.048 + length(lines) * lh
+  grid::grid.rect(x = RP_X0, y = y, width = RP_X1 - RP_X0, height = h, just = c("left", "top"),
+                  gp = grid::gpar(fill = col, col = NA))
+  grid::grid.text(paste0("FAST QC RUN STATUS: ", rc$status), x = RP_X0 + 0.02, y = y - 0.012, just = c("left", "top"),
+                  gp = grid::gpar(fontsize = 13, fontface = "bold", col = "white"))
+  for (i in seq_along(lines)) {
+    grid::grid.text(lines[i], x = RP_X0 + 0.02, y = y - 0.036 - (i - 1) * lh, just = c("left", "top"),
+                    gp = grid::gpar(fontsize = 8.5, col = "white"))
+  }
+  y - h - 0.02
+}
+
+# The list of the run checks: what is checked, the rule, the result, a PASSED / FAILED label and the page
+# of the report that shows it. Returns the new y.
+rp_run_checks_table <- function(rc, toc, y) {
+  ck <- rc$checks
+  pages <- vapply(ck$section, function(s) {
+    pg <- rp_section_page(s, toc)
+    if (is.na(pg)) "-" else as.character(pg)
+  }, character(1), USE.NAMES = FALSE)
+  df <- data.frame(Check = ck$check, Rule = ck$rule, Result = ck$result, Status = ck$status, Page = pages,
+                   check.names = FALSE, stringsAsFactors = FALSE)
+  rp_table(df, y, fontsize = 7.5, align = c("l", "l", "l", "l", "r"),
+           wrap = c(Check = 30, Rule = 42, Result = 30),
+           badge = list(col = "Status", colours = rp_check_colours()), fill = TRUE)
+}
+
+# The contents of the report on page 1, as one block that looks like the table of the run checks: a blue header
+# bar with the two columns "Contents" (the name of the section) and "Page" (right-aligned), then one row for each
+# page, with white and light blue rows one after the other. Returns the new y.
+rp_contents_row_height <- function(fontsize = 7.5) {
+  fontsize * 1.3 / 72 / RP_H + 2 * fontsize * 0.45 / 72 / RP_H     # the same row height as rp_table()
+}
+
+rp_contents <- function(toc, y, fontsize = 7.5) {
+  n    <- nrow(toc)
+  rh   <- rp_contents_row_height(fontsize)
+  vpad <- fontsize * 0.45 / 72 / RP_H
+  pad  <- 0.07 / RP_W                                  # 0.07 inch, as in rp_table()
+  w    <- min(RP_X1 - RP_X0, RP_CONTENTS_WIDTH / RP_W)   # a narrow block: the page numbers stay close to the names
+  xr   <- RP_X0 + w                                      # its right edge
+  # the header bar
+  grid::grid.rect(x = RP_X0, y = y, width = w, height = rh, just = c("left", "top"),
+                  gp = grid::gpar(fill = RP$blue, col = NA))
+  grid::grid.text("Contents", x = RP_X0 + pad, y = y - vpad, just = c("left", "top"),
+                  gp = grid::gpar(fontsize = fontsize, fontface = "bold", col = "white"))
+  grid::grid.text("Page", x = xr - pad, y = y - vpad, just = c("right", "top"),
+                  gp = grid::gpar(fontsize = fontsize, fontface = "bold", col = "white"))
+  y <- y - rh
+  for (i in seq_len(n)) {
+    # every second row is light blue, over the whole width
+    if (i %% 2 == 0) {
+      grid::grid.rect(x = RP_X0, y = y, width = w, height = rh, just = c("left", "top"),
+                      gp = grid::gpar(fill = RP$light, col = NA))
+    }
+    grid::grid.text(as.character(toc$Section[i]), x = RP_X0 + pad, y = y - vpad, just = c("left", "top"),
+                    gp = grid::gpar(fontsize = fontsize, col = RP$dark))
+    grid::grid.text(as.character(toc$Page[i]), x = xr - pad, y = y - vpad, just = c("right", "top"),
+                    gp = grid::gpar(fontsize = fontsize, col = RP$dark))
+    y <- y - rh
+  }
+  grid::grid.lines(x = c(RP_X0, xr), y = y, gp = grid::gpar(col = "grey70", lwd = 0.8))
+  y - 0.012
+}
+
 # ---- page 1: overview ----
 rp_page_overview <- function(config, nums, page, n_pages, toc = NULL) {
   study <- config$study_name %||% ""
   pr    <- nums$probes
   array_txt <- if (!is.null(pr) && "array_type" %in% colnames(pr)) array_name(pr$array_type[1]) else "unknown"
   run <- rp_run_info()
+  # the run checks, in the order of the pages that show them
+  if (!is.null(nums$run_checks)) nums$run_checks$checks <- rp_order_by_page(nums$run_checks$checks, toc)
   y <- rp_page("GCC DNAm preprocessing pipeline - Run Overview", NULL, page, n_pages, study, link = PIPELINE_URL)
-  
+
   # ---- row 1: the run ----
   row1 <- list(
     list(label = "STUDY", value = study, note = paste0("report of ", format(run$end, "%Y-%m-%d"))),
@@ -750,13 +1082,27 @@ rp_page_overview <- function(config, nums, page, n_pages, toc = NULL) {
     list(list(label = "CHUNKS", value = as.character(nums$n_chunks_run), note = paste0("of ", nums$n_chunks_all)))
   )
   y <- rp_cards(row2, y)
-  
+
+  # ---- the run status, below the two rows of boxes ----
+  y <- rp_run_status_banner(nums, toc, y)
+
+  # ---- the run checks, each with PASSED / FAILED ----
+  if (!is.null(nums$run_checks)) {
+    y <- rp_heading("FAST QC Run checks", y)
+    y <- rp_run_checks_table(nums$run_checks, toc, y)
+  }
+
   # ---- what the next pages show ----
   if (!is.null(toc) && nrow(toc)) {
-    y <- rp_heading("Contents", y)
-    y <- rp_table(toc, y, fontsize = 8.5, align = c("r", "l", "l"), wrap = c(`What it shows` = 75))
+    # the columns Contents and Page (each page says in its header what it shows); left out if the page has
+    # no room for it (many failed checks)
+    needed <- (nrow(toc) + 1) * rp_contents_row_height() + 0.02          # the header bar and the rows
+    if (y - needed > 0.06) {
+      y <- rp_contents(toc, y)
+    } else {
+      y <- rp_lines("The list of the pages is left out because there is no room for it here.", y, fontsize = 8, col = RP$grey)
+    }
   }
-  rp_lines("All numbers are read from the output files of the pipeline steps.", y, fontsize = 7.5, col = RP$grey)
   invisible(NULL)
 }
 
@@ -1078,13 +1424,180 @@ rp_page_framingham_table <- function(nums, y) {
   invisible(NULL)
 }
 
+# ---- dip test of unimodality of the BMIQ betas: a small summary table ----
+rp_page_dip_table <- function(config, nums, y) {
+  dip <- nums$dip
+  if (is.null(dip)) return(invisible(y))
+  y <- rp_heading("Unimodality of the BMIQ beta values (dip test)", y)
+  # the run check on this table: the status of this run on the row it is decided on, and the rule below
+  status <- rp_check_status(nums, "Non-unimodality")
+  tab <- rp_add_status_col(dip$summary, dip$summary$Metric == "Percent non-unimodal", status)
+  y <- rp_table(tab, y, fontsize = 7.5, align = c("l", "r", "l")[seq_len(ncol(tab))],
+                badge = list(col = RP_STATUS_COL, colours = rp_check_colours()))
+  min_pc <- tryCatch(dip_min_percent(config), error = function(e) 95)
+  p_thr  <- tryCatch(dip_p_threshold(config), error = function(e) 0.05)
+  rc     <- nums$run_checks
+  check_note <- if (!is.null(rc)) paste0("Run check: the percent of non-unimodal samples (p < ", p_thr, ") must be >= ", min_pc,
+                       "%, otherwise the run is marked FAILED.",
+                       if (!is.na(status)) paste0(" This run: ", status, "."))
+  note <- paste(check_note,
+                "Hartigan's dip test on the BMIQ beta values of each sample (all probes). A p-value below the",
+                "threshold means that the sample is non-unimodal. Methylation data are normally bimodal, so most",
+                "samples are expected to be non-unimodal.")
+  if (dip$n_no_p > 0) note <- paste(note, dip$n_no_p, "sample(s) without a p-value are not counted in the percent.")
+  rp_lines(strwrap(note, width = 140), y, fontsize = 7, col = RP$grey)
+  invisible(NULL)
+}
+
+# ---- page: sample QC checks (bead count and detection p-value; R/qc_acceptance.R) ----
+# A one-row table for a check on the samples: how many meet the rule, the percentage, the percentage required
+# and the status
+rp_sample_check_table <- function(chk, y) {
+  df <- data.frame(`Samples with a value` = as.character(chk$n_tested),
+                   `Samples meeting the rule` = as.character(chk$n_ok),
+                   Percent = sprintf("%.1f%%", chk$percent),
+                   Required = paste0(">= ", format(chk$min_percent), "%"),
+                   check.names = FALSE, stringsAsFactors = FALSE)
+  df[[RP_STATUS_COL]] <- if (chk$passed) "PASSED" else "FAILED"
+  rp_table(df, y, fontsize = 7.5, align = c("r", "r", "r", "r", "l"),
+           badge = list(col = RP_STATUS_COL, colours = rp_check_colours()))
+}
+
+rp_page_sample_qc_checks <- function(config, nums, figs, page, n_pages) {
+  acc <- nums$acceptance
+  y <- rp_page("Sample QC checks", "Bead count and detection p-value of the samples, against the rules of the run checks",
+               page, n_pages, config$study_name %||% "")
+  # a heading, the table, the plot of one check and, below the plot, its description
+  one <- function(chk, key, heading, note, y) {
+    y <- rp_heading(heading, y)
+    y <- rp_sample_check_table(chk, y)
+    if (key %in% names(figs)) y <- rp_place_plot(figs[[key]], y - 0.005, max_height = 0.27)
+    y <- rp_lines(strwrap(note, width = 140), y, fontsize = 7, col = RP$grey)
+    y - 0.01
+  }
+  common <- paste("Samples that meet the rule are blue and the others dark red; nothing is removed because of this check.",
+                  "Samples removed by the sample QC are included.",
+                  "The values of every sample are in the per-sample table in the FAST_qc_output folder.")
+  if (!is.null(acc$bead)) {
+    b <- acc$bead
+    y <- one(b, "bead_count", "Bead count",
+             paste0("Mean bead count of each sample: the number of beads behind a probe, averaged over all probes. Run check: ",
+                    "at least ", format(b$min_percent), "% of the samples must have a mean bead count of ", format(b$threshold),
+                    " or more. ", common), y)
+  }
+  if (!is.null(acc$detection)) {
+    d <- acc$detection
+    y <- one(d, "detection_pvalue", "Detection p-value",
+             paste0("Average detection p-value of each sample over all probes (log scale). Run check: at least ",
+                    format(d$min_percent), "% of the samples must have an average detection p-value below ", format(d$threshold),
+                    ". ", common), y)
+  }
+  invisible(NULL)
+}
+
+# ---- page: control-probe PCs (information only; R/qc_acceptance.R) ----
+rp_page_control_pca <- function(config, nums, figs, page, n_pages) {
+  info <- nums$acceptance$pca
+  y <- rp_page("Control-probe PCA", "Control-probe PCs that explain the variance (information only, not a run check)",
+               page, n_pages, config$study_name %||% "")
+  y <- rp_heading(paste0("Control-probe PCs that explain at least ", format(info$threshold_percent), "% of the variance"), y)
+  sm <- data.frame(
+    Metric = c("Samples in the scores table", "Control probes used", "PCs in total", "Variance threshold",
+               "PCs needed to reach the threshold", "Variance explained by these PCs"),
+    Value  = c(as.character(info$n_samples), if (is.na(info$n_probes)) "NA" else as.character(info$n_probes),
+               as.character(info$n_pcs_total), paste0(format(info$threshold_percent), "%"), as.character(info$n_pcs),
+               sprintf("%.1f%%", info$cumulative_at_cutoff)),
+    stringsAsFactors = FALSE
+  )
+  y <- rp_table(sm, y, fontsize = 7.5, align = c("l", "r"))
+  note <- paste("The control probes of the array (staining, extension, hybridization, bisulfite conversion, ...) show the technical",
+                "variation of the measurement. The PCA was done in step 03 on all samples, before any sample was removed.",
+                "This is information only: it does not decide if the run passes or fails. The scores of these PCs, the variance",
+                "explained and the summary are in the control probe PCA tables in the FAST_qc_output folder.")
+  # the plot, and its description below it
+  if ("control_probes_pca" %in% names(figs)) {
+    y <- rp_place_plot(figs[["control_probes_pca"]], y - 0.005, max_height = 0.27)
+  }
+  y <- rp_lines(strwrap(note, width = 140), y, fontsize = 7, col = RP$grey)
+  # the first PCs: the variance of each and the cumulative variance
+  vt <- info$variance
+  vt <- vt[seq_len(min(nrow(vt), max(info$n_pcs, 5))), , drop = FALSE]
+  df <- data.frame(PC = vt$pc, `Variance explained` = sprintf("%.2f%%", vt$variance_explained_percent),
+                   `Cumulative variance` = sprintf("%.2f%%", vt$cumulative_percent),
+                   check.names = FALSE, stringsAsFactors = FALSE)
+  y <- rp_heading("Variance explained by the first PCs", y - 0.005)
+  rp_table(df, y, fontsize = 7.5, align = c("l", "r", "r"), max_rows = 14,
+           more_note = "see the variance explained table in the FAST_qc_output folder")
+  invisible(NULL)
+}
+
+# ---- page: probe QC pass rate (R/qc_acceptance.R) ----
+rp_page_probe_qc <- function(config, nums, figs, page, n_pages) {
+  chk <- nums$acceptance$probes
+  y <- rp_page("Probe QC pass rate", "Probes that pass the bead count and detection p-value filters, in all chunks together",
+               page, n_pages, config$study_name %||% "")
+  y <- rp_heading("Probe QC pass rate (all chunks together, and each chunk)", y)
+  # all chunks first (the row of the run check), then the chunks
+  pc <- if (chk$n_chunks > 1) rbind(chk$total, chk$per_chunk) else chk$total
+  is_all <- pc$chunk == "all"
+  df <- data.frame(Chunk = ifelse(is_all, "All chunks", paste0("Chunk ", pc$chunk)),
+                   Start = rp_fmt(pc$probes_at_start),
+                   `After exclusions` = rp_fmt(pc$probes_after_exclusions),
+                   Kept = rp_fmt(pc$probes_kept),
+                   `Pass rate` = sprintf("%.1f%%", pc$pass_rate_percent),
+                   check.names = FALSE, stringsAsFactors = FALSE)
+  df[[RP_STATUS_COL]] <- ifelse(is_all, ifelse(pc$meets_threshold, "PASSED", "FAILED"), "")
+  y <- rp_table(df, y, fontsize = 7.5, align = c("l", "r", "r", "r", "r", "l"), max_rows = 20,
+                badge = list(col = RP_STATUS_COL, colours = rp_check_colours()))
+  note <- paste0("Start = probes in the data. After exclusions = probes left after the exclusion of SNP, cross-reactive/polymorphic ",
+                 "and sex-chromosome (XY) probes. Kept = probes left after the bead count and detection p-value filters; ",
+                 "for all chunks, the probes that are kept in every chunk (the probes of the merged data). ",
+                 "Pass rate = Kept / After exclusions, the share of the probes that also pass these two filters. ",
+                 "Run check: the pass rate of all chunks together must be ", format(chk$min_percent), "% or more, ",
+                 "otherwise the run is marked FAILED; the rows of the single chunks are for information. ",
+                 "The numbers are in the per-chunk table in the FAST_qc_output folder.")
+  # the plot, and its description below it
+  note_lines <- strwrap(note, width = 140)
+  note_h <- length(note_lines) * 7 * 1.5 / 72 / RP_H + 0.01
+  if ("probe_pass_rate" %in% names(figs)) {
+    y <- rp_place_plot(figs[["probe_pass_rate"]], y - 0.01, max_height = max(y - 0.07 - note_h, 0.25))
+  }
+  rp_lines(note_lines, y, fontsize = 7, col = RP$grey)
+  invisible(NULL)
+}
+
+# ---- page: correlation of the BMIQ betas between replicates (only when replicates are switched on) ----
+rp_page_replicates <- function(config, nums, figs, page, n_pages) {
+  reps <- nums$replicates
+  y <- rp_page("Replicates", "Pearson correlation of the BMIQ beta values between replicate samples",
+               page, n_pages, config$study_name %||% "")
+  y <- rp_heading(paste0("Correlation between replicates (", reps$n_groups, " replicate group(s))"), y)
+  tab <- rp_add_status_col(reps$summary, reps$summary$Metric == "min_correlation",
+                           rp_check_status(nums, "Correlation between replicates"))
+  y <- rp_table(tab, y, fontsize = 7.5, align = c("l", "r", "l")[seq_len(ncol(tab))],
+                badge = list(col = RP_STATUS_COL, colours = rp_check_colours()))
+  note <- paste("The Pearson correlation of the BMIQ beta values (all probes) is calculated for every pair of",
+                "samples of a replicate group: a group of three replicates gives three pairs (1-2, 1-3, 2-3).",
+                "A replicate that was removed by the sample QC is left out. The correlation of every pair is in",
+                "the replicate correlation table in the FAST_qc_output folder.",
+                paste0("Threshold: r > ", reps$threshold, ". ", reps$n_above, " pair(s) are above it (blue) and ",
+                       reps$n_below, " pair(s) are at or below it (dark red). Nothing is removed because of it."))
+  # the plot of the correlations of all pairs, below the table, and its description below the plot
+  note_lines <- strwrap(note, width = 140)
+  note_h <- length(note_lines) * 7 * 1.5 / 72 / RP_H + 0.01
+  if ("replicate_correlations" %in% names(figs)) {
+    y <- rp_place_plot(figs[["replicate_correlations"]], y - 0.01, max_height = max(y - 0.07 - note_h, 0.25))
+  }
+  rp_lines(note_lines, y, fontsize = 7, col = RP$grey)
+  invisible(NULL)
+}
+
 # ---- page: sample QC plots (a 3 x 2 grid) ----
 rp_page_qcplots <- function(config, nums, page, n_pages) {
   study <- config$study_name %||% ""
   y <- rp_page("Sample QC plots",
                "One point per sample. Removed samples are not shown. Dashed lines are the thresholds.",
                page, n_pages, study)
-  y <- rp_status_legend(y, keep = c("passed", "flagged"))
   d_all <- nums$qc
   d <- d_all[d_all$status != "removed", , drop = FALSE]   # removed samples are not shown
   q <- config$qc_thresholds %||% list()
@@ -1162,12 +1675,29 @@ write_report_pdf <- function(config, nums, chunks, suffix = "", figs = list()) {
     add_page("Sample QC plots", "Signal intensity, detection p-value, bead count, SNP outliers, sex check, control-probe PCA",
              function(i, n, toc) rp_page_qcplots(config, nums, i, n))
   }
+  if (!is.null(nums$acceptance$bead) || !is.null(nums$acceptance$detection)) {
+    add_page("Sample QC checks", "Bead count and detection p-value of the samples, against the rules of the run checks",
+             function(i, n, toc) rp_page_sample_qc_checks(config, nums, figs, i, n))
+  }
+  if (!is.null(nums$acceptance$pca)) {
+    add_page("Control-probe PCA", "Control-probe PCs that explain the variance (information only)",
+             function(i, n, toc) rp_page_control_pca(config, nums, figs, i, n))
+  }
   add_page("Probes", "Probes removed by each filter, in each chunk and in all chunks together",
            function(i, n, toc) rp_page_probes(config, nums, i, n))
-  if (have(c("beta", "M"))) {
-    add_page("Normalization", "Distribution of the BMIQ beta values and the M values", function(i, n, toc) {
+  if (!is.null(nums$acceptance$probes)) {
+    add_page("Probe QC pass rate", "Probes that pass the bead count and detection p-value filters, in all chunks together",
+             function(i, n, toc) rp_page_probe_qc(config, nums, figs, i, n))
+  }
+  if (have(c("beta", "M")) || !is.null(nums$dip)) {
+    add_page("Normalization",
+             paste0("Distribution of the BMIQ beta values and the M values",
+                    if (!is.null(nums$dip)) ", and the dip test of unimodality"),
+             function(i, n, toc) {
       rp_page_figures(config, figs, c("beta", "M"), "Normalization",
-                      "BMIQ-normalised beta values and M values of every sample", i, n)
+                      "BMIQ-normalised beta values and M values of every sample", i, n,
+                      reserve = if (!is.null(nums$dip)) 0.22 else 0,
+                      extra = function(y) rp_page_dip_table(config, nums, y))
     })
   }
   cc <- grep("^cell_counts_", names(figs), value = TRUE)
@@ -1197,6 +1727,10 @@ write_report_pdf <- function(config, nums, chunks, suffix = "", figs = list()) {
                                reserve = if (!is.null(nums$framingham)) 0.20 else 0,
                                extra = function(y) rp_page_framingham_table(nums, y))
              })
+  }
+  if (!is.null(nums$replicates)) {
+    add_page("Replicates", "Correlation of the BMIQ beta values between replicate samples, and a plot of every pair",
+             function(i, n, toc) rp_page_replicates(config, nums, figs, i, n))
   }
   add_page("Settings and software", "The settings of the run and the versions of R and the main packages",
            function(i, n, toc) rp_page_appendix(config, nums, i, n))
