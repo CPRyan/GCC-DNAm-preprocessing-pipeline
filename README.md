@@ -6,13 +6,26 @@ The pipeline is designed for large datasets that may not fit in memory as a sing
 
 The pipeline assumes users begin with a sample sheet and a directory of paired IDAT files. AWS/S3 downloading and study-specific data access are intentionally excluded from the public pipeline.
 
-**Tested on:** EPICv2 arrays (dried blood spots, 48 samples). The pipeline detects the array type (450k, EPICv1 or EPICv2) from the data and has code for all three, but only EPICv2 has been tested with this version. On 450k and EPICv1 data, check the results with extra care: the SNP outlier and sex checks, the probe filtering and the downstream modules have not been tested there, and the 450k probe lists are not included (see [Probe filtering](#probe-filtering)).
+**Tested on:** EPICv1 and EPICv2 arrays. The pipeline detects the array type (450k, EPICv1 or EPICv2) from the data and has code for all three, but 450k has not been tested with this version. On 450k data, check the results with extra care: the SNP outlier and sex checks, the probe filtering and the downstream modules have not been tested there, and the 450k probe lists are not included (see [Probe filtering](#probe-filtering)).
 
 **Using it takes four steps:** [1. Install the R packages](#step-1-install-the-r-packages), [2. Prepare your data](#step-2-prepare-your-data), [3. Clone the pipeline and fill in the config](#step-3-clone-the-pipeline-and-fill-in-the-config), [4. Run the pipeline](#step-4-run-the-pipeline). Then open the report (see [What you get](#what-you-get)).
 
+## Quick start
+
+If R and the packages are installed (Step 1), and your IDAT files and sample sheet are ready (Step 2):
+
+```bash
+git clone https://github.com/CPRyan/GCC-DNAm-preprocessing-pipeline.git
+cd GCC-DNAm-preprocessing-pipeline
+cp config/example_config.yml config/my_study.yml   # then set study_name and the three paths in it
+Rscript scripts/run_all_steps.R --config=config/my_study.yml
+```
+
+When it finishes, open the report: `output/data/Derived_Variables/{study_name}_report.pdf`.
+
 ## Step 1: Install the R packages
 
-R 4.0 or newer is needed. The example config switches on every result (cell counts, PC clocks, SystemsAge, DunedinPACE and FraminghamPACE), so a default run needs all of the packages below. Install them in R:
+R 4.0 or newer is needed (we tested R 4.4.1 with rlang 1.1.4: see the note on rlang below). The example config switches on every result (cell counts, PC clocks, SystemsAge, DunedinPACE and FraminghamPACE), so a default run needs all of the packages below. Install them in R:
 
 ```r
 # from CRAN
@@ -31,7 +44,11 @@ BiocManager::install(c("minfi", "Biobase", "wateRmelon", "FlowSorted.Blood.EPIC"
 # instead of about 10), so every sample failed it, and the function the SNP outlier check
 # uses (dont_normalize) is gone. Check with packageVersion("ewastools"): it should say 1.7.2.
 remotes::install_github("hhhh5/ewastools@f7646cacd73266708479b3fea5d625054d179f95")
-remotes::install_github("MorganLevineLab/methylCIPHER")
+# methylCIPHER must come from HigginsChenLab, pinned to this commit: it has calcPCClocks and calcSystemsAge, which use
+# the data files that the pipeline downloads from Zenodo. The older MorganLevineLab/methylCIPHER also says version 0.2.0,
+# but it does not have these functions: PC clocks and SystemsAge then fail with "'calcPCClocks' is not an exported
+# object from 'namespace:methylCIPHER'". Check: "calcPCClocks" %in% getNamespaceExports("methylCIPHER") should be TRUE.
+remotes::install_github("HigginsChenLab/methylCIPHER@19b12296b0d7eb7055a97d068064df635f44ce3e")
 remotes::install_github("danbelsky/DunedinPACE")
 remotes::install_github("will-marella/FraminghamPACE")
 ```
@@ -59,7 +76,7 @@ What the packages are used for:
 | `minfi`, `Biobase`, `wateRmelon`, `RPMM` | loading the IDATs, QC, Noob and BMIQ normalization |
 | `ewastools` (version 1.7.2, see above) | the EWAS tools control metrics, the SNP outlier check and the sex check |
 | `FlowSorted.Blood.EPIC` | cell counts |
-| `methylCIPHER` | PC clocks and SystemsAge |
+| `methylCIPHER` (HigginsChenLab version, see above) | PC clocks and SystemsAge |
 | `DunedinPACE` | DunedinPACE |
 | `FraminghamPACE` | FraminghamPACE |
 | `diptest` | the dip test of unimodality of the BMIQ betas |
@@ -69,6 +86,7 @@ Notes:
 
 - **Skipping a result.** If you switch a result off in the config (`noob_downstream`, `bmiq_downstream` and `FAST_QC`), you do not need its package. If a package is missing for a result that is switched on, that module fails with a warning and the other modules still run.
 - **Cell-count reference.** The default is `FlowSorted.Blood.EPIC`. The extended reference (12 cell types) is restricted: it needs a licence agreement signed by an authorized representative of your institution (see the LICENSE on the package's GitHub page, github.com/immunomethylomics/FlowSorted.BloodExtended.EPIC). To use it, install it with `remotes::install_github("immunomethylomics/FlowSorted.BloodExtended.EPIC")` and set `noob_downstream: cell_reference: FlowSorted.BloodExtended.EPIC` in the config.
+- **rlang version (PC clocks and SystemsAge).** methylCIPHER checks its data files by comparing `rlang::hash()` with fixed values, and rlang 1.3.0 (July 2026) changed all hash values, so with rlang 1.3.0 or newer the PC clocks and SystemsAge fail with "Data integrity check failed" although the files are intact. The cell counts need the newer rlang (a package they load requires it), so the pipeline uses both: when it finds rlang 1.3.0 or newer, step 06 installs rlang 1.2.0 into `local_data/rlang_1.2.0` in the pipeline folder the first time (it needs internet and a C compiler: the Xcode command line tools on a Mac, Rtools on Windows) and runs the PC clocks and SystemsAge in a separate R process that uses it. Everything else keeps your rlang, and nothing is installed in your R library. With an older rlang (we tested R 4.4.1 with rlang 1.1.4), no separate process is needed. If the installation fails, switch the two modules off (`pc_clocks: false` and `systems_age: false` under `noob_downstream` in the config).
 
 ## Step 2: Prepare your data
 
@@ -92,27 +110,11 @@ Prepare the IDAT files and the sample sheet wherever you like, on your computer 
 | `Age` | clocks and plots against age | age in years (a number) |
 | `Female` | sex check, clocks, plots by sex | `1` = female, `0` = male |
 | `SubjectID` | keeping samples of one person together | only needed when the samples are split into chunks (`n_chunks` above 1); samples of the same person share the same value |
-| `Replicate_Group` | the correlation between replicates | optional, only needed when `replicates: enabled` is `true` in the config (see below); replicates of the same sample share the same value, and samples that are not replicated are left empty |
+| `Replicate_Group` | the correlation between replicates | marks the replicates for the replicate check of FAST QC (see below); replicates of the same sample share the same value, and samples that are not replicated are left empty (e.g. rep_001, rep_001, rep_002, rep_002, rep_002) |
 
-`Age` and `Female` must have exactly these names, because the clocks look for them. The other column names can be changed in the config (section `sample_sheet`; the replicate column in section `replicates`).
+`Age` and `Female` must have exactly these names, because the clocks look for them. The other column names can be changed in the config (section `sample_sheet`; the replicate column in `FAST_QC: replicates`).
 
-An example with three samples:
-
-```text
-Sample_Name,Sentrix_ID,Sentrix_Position,SubjectID,IDATid,Female,Age
-sample_001,203546000006,R01C01,subj_001,203546000006_R01C01,1,34
-sample_002,203546000006,R02C01,subj_002,203546000006_R02C01,0,41
-sample_003,203546000006,R03C01,subj_003,203546000006_R03C01,1,29
-```
-
-Notes:
-
-- Spreadsheet programs can turn the 12-digit `Sentrix_ID` into `2.03546E+11` when you save. Open the CSV in a text editor to check that the digits are intact.
-- An Illumina sample sheet with a `[Data]` section also works.
-
-**Replicates (optional).** If your study has replicates (the same sample measured more than once), add the column `Replicate_Group` and give the replicates of one sample the same value, for example `rep_001`. Leave the column empty for samples that are not replicated. Then set `replicates: enabled: true` in the config. In step 09, the pipeline calculates the Pearson correlation of the BMIQ betas for every pair of samples in a group: a group of three replicates gives three pairs (1-2, 1-3 and 2-3). If you use another column name, or several columns that must all match (for example a subject and a time point), list them under `replicates: group_cols`. The replicates of a group are kept in the same chunk. The correlations are part of FAST QC (see [Run checks](#run-checks)), so they are only made with `FAST_QC: enabled: true`. The pairs are judged against a Pearson correlation threshold, `FAST_QC: replicate_correlation_threshold` (0.9 by default): a pair with r above it passes, and the others are flagged in the plot and the table. Nothing is removed because of it. The option is off by default, and a run with FAST QC on but without replicates is marked FAILED in the report (the replicates are missing).
-
-An example with two replicates of `sample_001`:
+An example (the last column, `Replicate_Group`, marks the replicates: here `sample_001` and `sample_001_rep` are replicates of each other, and `sample_002` is not replicated, so its value is empty):
 
 ```text
 Sample_Name,Sentrix_ID,Sentrix_Position,SubjectID,IDATid,Female,Age,Replicate_Group
@@ -120,6 +122,15 @@ sample_001,203546000006,R01C01,subj_001,203546000006_R01C01,1,34,rep_001
 sample_001_rep,203546000006,R02C01,subj_001,203546000006_R02C01,1,34,rep_001
 sample_002,203546000006,R03C01,subj_002,203546000006_R03C01,0,41,
 ```
+
+Notes:
+
+- Spreadsheet programs can turn the 12-digit `Sentrix_ID` into `2.03546E+11` when you save. Open the CSV in a text editor to check that the digits are intact.
+- An Illumina sample sheet with a `[Data]` section also works.
+
+**Replicates.** The correlation between replicates (the same sample measured more than once) is a check of FAST QC, so mark the replicates in the sample sheet: add the column `Replicate_Group` and give the replicates of one sample the same value, for example `rep_001` (see the example above). Leave it empty for samples that are not replicated. If you use another column name, or several columns that must all match (for example a subject and a time point), list them under `FAST_QC: replicates: group_cols` in the config.
+
+In step 09, the pipeline calculates the Pearson correlation of the BMIQ betas for every pair of samples in a group (three replicates give three pairs: 1-2, 1-3 and 2-3). The replicates of a group are kept in the same chunk. A pair passes if its correlation is above `FAST_QC: replicate_correlation_threshold` (0.9 by default); the others are flagged in the plot and the table, and nothing is removed. The correlations are a FAST QC check (see [Run checks](#run-checks)), so they are made whenever `FAST_QC: enabled` is `true`. A sample sheet without replicates (no `Replicate_Group` column, or no value shared by two or more samples) fails this check: the run still goes to the end and is marked FAILED in the report (the replicates are missing).
 
 ## Step 3: Clone the pipeline and fill in the config
 
@@ -142,16 +153,7 @@ Copy the example config and edit the copy:
 cp config/example_config.yml config/my_study.yml
 ```
 
-At the top of the file, set the run name and the three paths (full paths, no `~`):
-
-```yaml
-study_name: My_study
-
-paths:
-  idat_dir: /home/me/data/idats
-  sample_sheet: /home/me/data/sample_sheet.csv
-  output_dir: /home/me/output
-```
+At the top of the file, set the run name (`study_name`) and the three paths in the `paths` section: `idat_dir` (the folder with the IDAT files), `sample_sheet` (the sample sheet file) and `output_dir` (where the results go). Use full paths: no `~`, no relative paths and no `/` at the end. The config file shows an example for each path.
 
 The `study_name` is used to name all outputs. You set only the output folder; the subfolders `data`, `figures` and `logs` are created inside it. Inside `data`, every step has its own folder, named like its script (for example `08_bmiq` for `08_bmiq.R`).
 
@@ -161,7 +163,6 @@ That is all you need to start. Everything below the line `ADVANCED SETTINGS` in 
 |---|---|
 | `sample_sheet` | the names of the sample sheet columns, and whether IDATs are searched in subfolders |
 | `chunking` | number of chunks, grouping columns, random seed |
-| `replicates` | switch on the correlation between replicates (off by default), the sample sheet column(s) that mark the replicates, and the correlation threshold (0.9 by default) |
 | `noob_downstream` | which results are calculated on the Noob data (cell counts and their reference, PC clocks, SystemsAge, DunedinPACE) |
 | `qc_thresholds` | sample QC thresholds |
 | `ewas_tools_qc` | the EWAS tools checks (must stay on) |
@@ -169,7 +170,7 @@ That is all you need to start. Everything below the line `ADVANCED SETTINGS` in 
 | `probe_filtering` | probe filters, their thresholds and the probe list file names |
 | `bmiq` | number of cores and log detail for BMIQ |
 | `bmiq_downstream` | FraminghamPACE, the report, the matrices, and its own `plots` (cell counts, clocks, pace of aging, beta and M value distributions) |
-| `FAST_QC` | all or nothing: `enabled: true` (default) or `false` switches all of FAST QC on or off (the run checks, the dip test, the replicate correlations, the control-probe PCs, their tables, plots and report pages). It also has the thresholds of the checks and its own `plots` (see [Run checks](#run-checks)) |
+| `FAST_QC` | all or nothing: `enabled: true` (the default) or `false`. Also the thresholds of the run checks, the `replicates` setting (the sample sheet column(s) that mark the replicates) and its own `plots` (see [Run checks](#run-checks)) |
 
 ## Step 4: Run the pipeline
 
@@ -183,15 +184,15 @@ Rscript scripts/run_all_steps.R --config=config/my_study.yml
 
 This runs steps 00 to 09 in order, for all chunks. Each step runs in its own R process, exactly as if you had started it yourself, so it writes its own log (see [Logs](#logs)) and frees its memory before the next step starts. The run stops at the first step that fails. At the end, a summary table shows the status, run time, number of warnings and number of failed modules of every step.
 
-The first run downloads two reference files into the `data/` folder of the repository (about 6 GB in total), so it needs an internet connection and disk space. BMIQ is the slowest step.
+The first run downloads two reference files into the `data` folder of the repository (about 6 GB in total), so it needs an internet connection and disk space. BMIQ is the slowest step.
 
 When it finishes, look at:
 
 - `output/data/Derived_Variables/My_study_report.pdf`: the report, with the sample and probe numbers and which samples were removed and why, ready for a methods section;
 - `output/data/09_bmiq_downstream/My_study_methods_summary.txt`: the same numbers as text;
-- `output/data/Derived_Variables/`: the files meant for further analysis (see [What you get](#what-you-get));
-- `output/data/FAST_qc_output/`: the tables and plots of the run checks (see [QC output](#qc-output));
-- `output/logs/`: one log per step, with everything the step printed.
+- `output/data/Derived_Variables`: the files meant for further analysis (see [What you get](#what-you-get));
+- `output/data/FAST_qc_output`: the tables and plots of the run checks (see [QC output](#qc-output));
+- `output/logs`: one log per step, with everything the step printed.
 
 ### Options
 
@@ -221,7 +222,7 @@ nohup Rscript scripts/run_all_steps.R --config=config/my_study.yml > /dev/null 2
 tail -F output/logs/run_all_steps.log
 ```
 
-Press Ctrl+C to stop following the log; the run itself continues. Each step also writes its own log in `output/logs/`.
+Press Ctrl+C to stop following the log; the run itself continues. Each step also writes its own log in `output/logs`.
 
 ### Run step by step
 
@@ -280,56 +281,79 @@ The outputs meant for further analysis and sharing are collected in `data/Derive
 
 ### QC output
 
-The tables and plots of the run checks are saved in the folder `FAST_qc_output`, inside `output/data/`, at the end of step 09 (see [Run checks](#run-checks)). The files are named `{study_name}_...`:
+The tables and plots of the run checks are saved at the end of step 09 in the folder `FAST_qc_output`, inside `output/data` (see [Run checks](#run-checks)). The files are named `{study_name}_...`. Each check has a table, a summary table (columns `metric` and `value`) and a plot.
 
-| File | Content |
-|---|---|
-| `{study_name}_run_checks.csv` | the run checks (see [Run checks](#run-checks)): one row per check with the `rule`, the `result`, the `status` (`PASSED`, `FAILED` or `NOT RUN`), the `reason` if it failed and the `report_section` that shows it |
-| `{study_name}_probe_qc_pass_rate_per_chunk.csv` | the probe QC pass rate run check: the row `all` (all chunks together, the one the check uses) and one row per chunk (for information): `probes_at_start`, `probes_after_exclusions` (after the SNP, cross-reactive and XY probes are excluded), `probes_kept` (for `all`: the probes that are kept in every chunk), `pass_rate_percent` (`probes_kept` / `probes_after_exclusions`, the percentage the check uses) and `meets_threshold`. The probes are filtered per chunk, so there is no per-sample table for this check |
-| `{study_name}_probe_qc_pass_rate_summary.csv` | the summary of all chunks together (columns `metric` and `value`): `n_chunks`, `probes_at_start`, `probes_after_exclusions`, `probes_kept_in_all_chunks`, `pass_rate_percent`, `required_percent` |
-| `{study_name}_bead_count_per_sample.csv` | the bead count run check, one row per sample (all samples of the run, including the ones removed by the sample QC): the sample name and `IDATid`, the `chunk`, `mean_beadcount`, the `threshold`, `meets_threshold` and `removed_by_sample_qc` |
-| `{study_name}_bead_count_summary.csv` | the summary (columns `metric` and `value`): `n_samples`, `n_with_value`, `threshold`, `n_meeting_threshold`, `percent_meeting_threshold`, `required_percent` |
-| `{study_name}_detection_pvalue_per_sample.csv` | the detection p-value run check, one row per sample, like the bead count table but with `average_det_pval` |
-| `{study_name}_detection_pvalue_summary.csv` | the summary of the detection p-value check, the same metrics as the bead count summary |
-| `{study_name}_BMIQ_dip_test.csv` | the dip test of unimodality of the BMIQ betas of every sample: the sample name, the `IDATid`, the `p_value` and `non_unimodal` (`TRUE` when the p-value is below `dip_p_threshold`, 0.05 by default); all chunks together |
-| `{study_name}_BMIQ_dip_test_summary.csv` | the summary of the dip test, the same numbers as in the report (columns `metric` and `value`): `n_samples`, `p_value_threshold`, `n_non_unimodal`, `percent_non_unimodal` |
-| `{study_name}_BMIQ_replicate_correlations.csv` | only with `replicates: enabled: true`. One row per pair of replicates: the `replicate_group`, the sample name and `IDATid` of both samples (`Sample_Name_1`, `IDATid_1`, `Sample_Name_2`, `IDATid_2`) the Pearson `correlation` of their BMIQ betas, and `above_threshold` (`TRUE` when the correlation is above `FAST_QC: replicate_correlation_threshold`, 0.9 by default); all chunks together |
-| `{study_name}_BMIQ_replicate_correlation_summary.csv` | only with `replicates: enabled: true`. The summary of these correlations, the same numbers as in the report (columns `metric` and `value`): `n_pairs`, `mean_correlation`, `median_correlation`, `min_correlation` |
-| `{study_name}_control_probes_pca_scores.csv` | the scores of every sample on the control-probe PCs that explain at least `control_pca_variance_percent` (80) % of the variance: the sample name, the `IDATid` and the columns `PC1`, `PC2`, ... The PCA was done in step 03 on all samples before any sample was removed, so removed samples are included. Information only: it does not decide if the run passes |
-| `{study_name}_control_probes_pca_summary.csv` | the summary of the control-probe PCs (columns `metric` and `value`): `n_samples`, `n_control_probes_used`, `n_pcs_total`, `variance_threshold_percent`, `n_pcs_for_threshold` (the number of PCs that explain at least the threshold), `cumulative_variance_percent_at_cutoff` |
-| `{study_name}_control_probes_pca_variance_explained.csv` | every control-probe PC with `variance_explained_percent`, `cumulative_percent` and `in_variance_set` (`TRUE` for the PCs that are needed to reach the threshold) |
-| `{study_name}_replicate_correlations.pdf` | only with `replicates: enabled: true`. One point per pair of replicates, ordered by the Pearson correlation of their BMIQ betas, with the threshold as a dashed line. Pairs above the threshold are blue and the others dark red. The legend shows both colours, also when no pair is dark red |
-| `{study_name}_bead_count.pdf` | run check: the mean bead count of every sample, ordered by value, with the threshold as a dashed line. Samples that meet the rule are blue and the others dark red. The legend shows both colours, also when no sample is dark red |
-| `{study_name}_detection_pvalue.pdf` | run check: the average detection p-value of every sample (log scale), ordered by value, with the threshold as a dashed line. Same colours |
-| `{study_name}_probe_pass_rate.pdf` | run check: the probe QC pass rate of all chunks together and of every chunk as bars, with the required pass rate as a dashed line. Same colours |
-| `{study_name}_control_probes_pca_variance.pdf` | the variance explained by each control-probe PC (bars) and the cumulative variance (line), with the threshold as a dashed line. The PCs that are needed to reach the threshold are blue |
+**All checks**
+
+- `{study_name}_run_checks.csv`: one row per check, with the `rule`, the `result`, the `status` (`PASSED`, `FAILED` or `NOT RUN`), the `reason` if it failed and the `report_section` that shows it.
+
+**Probe QC pass rate**
+
+- `{study_name}_probe_qc_pass_rate_per_chunk.csv`: the row `all` (all chunks together, the one the check uses) and one row per chunk (for information), with `probes_at_start`, `probes_after_exclusions` (after the SNP, cross-reactive and XY probes are excluded), `probes_kept` (for `all`: the probes kept in every chunk), `pass_rate_percent` (`probes_kept` / `probes_after_exclusions`) and `meets_threshold`. The probes are filtered per chunk, so there is no per-sample table for this check.
+- `{study_name}_probe_qc_pass_rate_summary.csv`: `n_chunks`, `probes_at_start`, `probes_after_exclusions`, `probes_kept_in_all_chunks`, `pass_rate_percent`, `required_percent`.
+- `{study_name}_probe_pass_rate.pdf`: bars for all chunks together and for every chunk, with the required pass rate as a dashed line.
+
+**Bead count**
+
+- `{study_name}_bead_count_per_sample.csv`: one row per sample (all samples of the run, including the ones removed by the sample QC): the sample name and `IDATid`, the `chunk`, `mean_beadcount`, the `threshold`, `meets_threshold` and `removed_by_sample_qc`.
+- `{study_name}_bead_count_summary.csv`: `n_samples`, `n_with_value`, `threshold`, `n_meeting_threshold`, `percent_meeting_threshold`, `required_percent`.
+- `{study_name}_bead_count.pdf`: the mean bead count of every sample, ordered by value, with the threshold as a dashed line.
+
+**Detection p-value**
+
+- `{study_name}_detection_pvalue_per_sample.csv` and `{study_name}_detection_pvalue_summary.csv`: the same as for the bead count, with `average_det_pval` instead of `mean_beadcount`.
+- `{study_name}_detection_pvalue.pdf`: the average detection p-value of every sample (log scale), ordered by value, with the threshold as a dashed line.
+
+**Dip test**
+
+- `{study_name}_BMIQ_dip_test.csv`: the dip test of unimodality of the BMIQ betas of every sample (all chunks together): the sample name, the `IDATid`, the `p_value` and `non_unimodal` (`TRUE` when the p-value is below `dip_p_threshold`, 0.05 by default).
+- `{study_name}_BMIQ_dip_test_summary.csv`: `n_samples`, `p_value_threshold`, `n_non_unimodal`, `percent_non_unimodal` (the same numbers as in the report).
+
+**Replicates** (only when the sample sheet has replicates)
+
+- `{study_name}_BMIQ_replicate_correlations.csv`: one row per pair of replicates (all chunks together): the `replicate_group`, the sample name and `IDATid` of both samples (`Sample_Name_1`, `IDATid_1`, `Sample_Name_2`, `IDATid_2`), the Pearson `correlation` of their BMIQ betas, and `above_threshold` (`TRUE` when the correlation is above `FAST_QC: replicate_correlation_threshold`, 0.9 by default).
+- `{study_name}_BMIQ_replicate_correlation_summary.csv`: `n_pairs`, `mean_correlation`, `median_correlation`, `min_correlation`.
+- `{study_name}_replicate_correlations.pdf`: one point per pair, ordered by correlation, with the threshold as a dashed line.
+
+**Control-probe PCA** (information only: it does not decide if the run passes)
+
+- `{study_name}_control_probes_pca_scores.csv`: the scores of every sample on the control-probe PCs that explain at least `control_pca_variance_percent` (80) % of the variance: the sample name, the `IDATid` and the columns `PC1`, `PC2`, ... The PCA was done in step 03 on all samples before any sample was removed, so removed samples are included.
+- `{study_name}_control_probes_pca_summary.csv`: `n_samples`, `n_control_probes_used`, `n_pcs_total`, `variance_threshold_percent`, `n_pcs_for_threshold`, `cumulative_variance_percent_at_cutoff`.
+- `{study_name}_control_probes_pca_variance_explained.csv`: every PC with `variance_explained_percent`, `cumulative_percent` and `in_variance_set` (`TRUE` for the PCs needed to reach the threshold).
+- `{study_name}_control_probes_pca_variance.pdf`: the variance explained by each PC (bars) and the cumulative variance (line), with the threshold as a dashed line. The PCs needed to reach the threshold are blue.
+
+In the plots of the run checks, samples (or pairs, or chunks) that meet the rule are blue and the others dark red. The legend shows both colours, also when nothing is dark red.
 
 ### Report
 
-At the end of step 09, the pipeline writes a report and a text file with the numbers behind it (switch both off with `bmiq_downstream: report: false`):
+At the end of step 09, the pipeline writes a report and a text file with the numbers behind it (switch both off with `bmiq_downstream: report: false`).
 
-- **`data/Derived_Variables/{study_name}_report.pdf`**: a report of about fourteen pages, in A4 format:
-  1. Overview: the summary boxes, the run status (**PASSED** or **FAILED**, see [Run checks](#run-checks)), the list of run checks with a PASSED / FAILED label, and the contents of the report.
-  2. Samples: the identity and control checks, all sample QC checks with their rules, the removed samples, and the samples that failed a check that is not used for filtering.
-  3. Sample QC plots: one point per sample for signal intensity, probes not detected, bead count, SNP outlier score, the sex check (X against Y signal) and the control-probe PCA, coloured by passed, flagged or removed.
-  4. Sample QC checks: the bead count and the detection p-value run checks, each with a small table (samples meeting the rule, percentage, percentage required, and the PASSED or FAILED label in the column *FAST QC status*) and a plot with one point per sample.
-  5. Control-probe PCA: the control-probe PCs that explain at least 80% of the variance (information only, not a run check): a summary table, the variance explained by each PC as a plot, and a table of the first PCs.
-  6. Probes: every filter with its number, percentage and reason, and a chart (for each chunk, if the chunks end up with different probes).
-  7. Probe QC pass rate: the probe QC pass rate run check: a table with the pass rate of all chunks together and of every chunk (the *FAST QC status* PASSED or FAILED is on the row of all chunks), and a bar plot.
-  8. Normalization: the distribution of the BMIQ beta values and of the M values, and a small table with the result of the dip test (number and percentage of samples that are non-unimodal, with the *FAST QC status* PASSED or FAILED of the run check) and the threshold of the run check.
-  9. Cell composition: the estimated cell-type proportions.
-  10. Epigenetic clocks: PC clocks against age.
-  11. SystemsAge: the scores of the systems against age.
-  12. Pace of aging: the DunedinPACE and FraminghamPACE scores.
-  13. Replicates (only with `replicates: enabled: true`): a small table with the correlation between the BMIQ betas of replicate samples (the number of pairs and the mean, median and minimum correlation, with the *FAST QC status* PASSED or FAILED of the run check on the row of the minimum correlation), and the plot of every pair. Pairs above the threshold are blue and the others dark red.
-  14. Settings and software: the settings of the run and the versions of R and the main packages.
+**`data/Derived_Variables/{study_name}_report.pdf`** is an A4 report of about fourteen pages:
 
-  The plots on the normalization, cell composition, clocks and pace of aging pages are the same as the figures in the `figures` folder; the plots on the pages of the checks, the control-probe PCA and the replicates are the same as the plots in `FAST_qc_output`. If you switch a plot off in `bmiq_downstream: plots` or `FAST_QC: plots`, its page is left out of the report. A page that fails is replaced by a note, and the other pages are still made.
-- **`data/{study_name}_methods_summary.txt`**: the same numbers as text for a methods section, plus the settings and the versions of R and the main packages.
+| Page | What it shows |
+|---|---|
+| 1. Overview | the summary boxes, the run status (**PASSED** or **FAILED**, see [Run checks](#run-checks)), the list of run checks with a PASSED / FAILED label, and the contents of the report |
+| 2. Samples | the identity and control checks, all sample QC checks with their rules, the removed samples, and the samples that failed a check that is not used for filtering |
+| 3. Sample QC plots | one point per sample for signal intensity, probes not detected, bead count, SNP outlier score, the sex check (X against Y signal) and the control-probe PCA, coloured by passed, flagged or removed |
+| 4. Sample QC checks | the bead count and detection p-value run checks: a small table (samples meeting the rule, percentage, percentage required, and the PASSED or FAILED label in the column *FAST QC status*) and a plot with one point per sample |
+| 5. Control-probe PCA | the PCs that explain at least 80% of the variance (information only, not a run check): a summary table, the variance explained by each PC, and a table of the first PCs |
+| 6. Probes | every filter with its number, percentage and reason, and a chart (for each chunk, if the chunks end up with different probes) |
+| 7. Probe QC pass rate | the probe QC pass rate run check: the pass rate of all chunks together and of every chunk (the *FAST QC status* is on the row of all chunks), and a bar plot |
+| 8. Normalization | the distribution of the BMIQ betas and of the M values, and a small table with the dip test result (number and percentage of non-unimodal samples, the threshold and the *FAST QC status*) |
+| 9. Cell composition | the estimated cell-type proportions |
+| 10. Epigenetic clocks | PC clocks against age |
+| 11. SystemsAge | the scores of the systems against age |
+| 12. Pace of aging | the DunedinPACE and FraminghamPACE scores |
+| 13. Replicates | only when the sample sheet has replicates: a small table (number of pairs, mean, median and minimum correlation, with the *FAST QC status* on the row of the minimum) and the plot of every pair; pairs above the threshold are blue and the others dark red |
+| 14. Settings and software | the settings of the run and the versions of R and the main packages |
+
+The plots on the normalization, cell composition, clocks and pace of aging pages are the same as the figures in `figures`; the plots on the check, control-probe PCA and replicate pages are the same as the plots in `FAST_qc_output`. If you switch a plot off in `bmiq_downstream: plots` or `FAST_QC: plots`, its page is left out of the report. A page that fails is replaced by a note, and the other pages are still made.
+
+**`data/09_bmiq_downstream/{study_name}_methods_summary.txt`** has the same numbers as text for a methods section, plus the settings and the versions of R and the main packages.
 
 ### Run checks
 
-At the end of step 09, the pipeline checks the run against a few acceptance rules. The result is on the first page of the report: a banner with **FAST QC RUN STATUS: PASSED** or **FAST QC RUN STATUS: FAILED**, and the list of the checks under the heading **FAST QC Run checks**, each with a PASSED, FAILED or NOT RUN label and the page of the report where it is shown. The banner also says that the run is FAILED if at least one check fails. If a check failed, the banner says which one, why, and on which page of the report to look. The same table is saved in `FAST_qc_output/{study_name}_run_checks.csv`, written at the top of the methods summary, and a failed check gives a warning in the log. A failed check does not stop the pipeline: all outputs are still written.
+At the end of step 09, the pipeline checks the run against the rules below (FAST QC). The result is on page 1 of the report: the banner **FAST QC RUN STATUS: PASSED** or **FAILED**, and the list of checks under **FAST QC Run checks**, each with its result, a PASSED, FAILED or NOT RUN label and the page of the report where it is shown. The same table is saved in `FAST_qc_output/{study_name}_run_checks.csv` and at the top of the methods summary, and a failed check gives a warning in the log.
 
 | Check | Rule | Setting |
 |---|---|---|
@@ -337,31 +361,23 @@ At the end of step 09, the pipeline checks the run against a few acceptance rule
 | Bead count | the mean bead count of the sample (the average over all probes) is at least `bead_count_min` (3) in at least `bead_count_min_percent` (95) % of the samples | `FAST_QC: bead_count_min`, `bead_count_min_percent` |
 | Detection p-value | the average detection p-value of the sample (over all probes) is below `detection_p_max` (0.05) in at least `detection_p_min_percent` (95) % of the samples | `FAST_QC: detection_p_max`, `detection_p_min_percent` |
 | Non-unimodality of the sample beta distributions | the dip test p-value is below `dip_p_threshold` (0.05) for at least `dip_min_percent` (95) % of the samples | `FAST_QC: dip_p_threshold`, `dip_min_percent` |
-| Correlation between replicates | every pair of replicates has a Pearson correlation of the BMIQ betas above `replicate_correlation_threshold` (0.9) | `FAST_QC: replicate_correlation_threshold` (and `replicates: enabled: true`) |
+| Correlation between replicates | every pair of replicates has a Pearson correlation of the BMIQ betas above `replicate_correlation_threshold` (0.9) | `FAST_QC: replicate_correlation_threshold` (and `FAST_QC: replicates: group_cols`) |
 
-FAST QC has its own block in the config, `FAST_QC`, next to `bmiq_downstream`, with the thresholds of the checks and its own `plots`:
+The thresholds are in the `FAST_QC` block of the config, next to `bmiq_downstream`. The control-probe PCs (`control_pca_variance_percent`, 80) are shown for information only and do not decide if the run passes.
 
-```yaml
-FAST_QC:
-  enabled: true                          # true = all of FAST QC, false = none of it
-  probe_pass_rate_min_percent: 80
-  bead_count_min: 3
-  bead_count_min_percent: 95
-  detection_p_max: 0.05
-  detection_p_min_percent: 95
-  dip_p_threshold: 0.05
-  dip_min_percent: 95
-  replicate_correlation_threshold: 0.9
-  control_pca_variance_percent: 80   # information only
-  plots:                                 # each plot can be switched off; `plots: false` switches all off
-    probe_pass_rate: true
-    bead_count: true
-    detection_pvalue: true
-    replicate_correlations: true
-    control_probes_pca: true
-```
+**All or nothing.** `FAST_QC: enabled: true` (the default) makes all the checks. `enabled: false` (or the short form `FAST_QC: false`) makes none of them: no run checks, no FAST QC RUN STATUS, no check pages, no dip test or replicate correlations, and no `FAST_qc_output` folder. There is no switch for a single check. The `plots` of `FAST_QC` only choose which plots are made (the tables and the checks stay); the `plots` of `bmiq_downstream` are for the other figures.
 
-FAST QC is all or nothing: `enabled: true` (the default) makes all the checks, and `enabled: false` (or the short form `FAST_QC: false`) makes none of them. Then step 09 makes no run checks, no FAST QC RUN STATUS and no check pages, does not calculate the dip test and the replicate correlations, and the folder `FAST_qc_output` is not created. There is no switch for a single check. The `plots` of `FAST_QC` only choose which plots are made (the tables and the checks stay), and the `plots` of `bmiq_downstream` are for the other figures. The replicate correlations also need `replicates: enabled: true`, because that setting also decides how the samples are put in chunks. (A config from before the `FAST_QC` block still works: the thresholds in `run_checks:`, `replicates: correlation_threshold` and `dip_p_threshold` and `dip_min_percent` directly in `bmiq_downstream:` are read when the `FAST_QC` block does not have them.) The run is FAILED if at least one check failed. A study without replicates (`replicates: enabled: false`, or no pair of replicates in the sample sheet) fails the replicate check: the run still goes to the end, and the report shows the run as FAILED, with the replicates missing as the reason. Set `FAST_QC: false` if you do not want FAST QC at all. A check that has no results to check for another reason (for example no dip test results) is NOT RUN and does not make the run fail. The bead count and detection p-value checks use the sample QC metrics of step 03 and cover every sample of the run, including the samples that the sample QC removed. For each check the pipeline writes a table (per sample, or per chunk for the probes) and a summary table, and a plot, in `FAST_qc_output` (see [QC output](#qc-output)), and a page in the report (see above). The checks are listed on page 1 in the order of the pages that show them. More checks can be added later in `compute_run_checks()` in `R/report.R`.
+**How the status is decided.**
+
+- The run is FAILED if at least one check failed. A failed check does not stop the pipeline: all outputs are still written.
+- A check that has no results to check (for example no dip test results) is NOT RUN and does not make the run fail.
+- A study without replicates (no replicate column in the sample sheet, or no value shared by two or more samples) fails the replicate check. The run still goes to the end, and the report shows it as FAILED, with the replicates missing as the reason.
+- Step 01 keeps the samples of a replicate group in the same chunk, so that every pair can be correlated. If you add or change the replicate column in the sample sheet, run step 01 again.
+- The bead count and detection p-value checks use the sample QC metrics of step 03 and cover every sample of the run, including the samples that the sample QC removed.
+
+For each check the pipeline writes a table, a summary table and a plot in `FAST_qc_output` (see [QC output](#qc-output)), and a page in the report. The checks are listed on page 1 in the order of the pages that show them. More checks can be added in `compute_run_checks()` in `R/report.R`.
+
+Older configs still work: a `replicates:` block at the top level of the config (instead of inside `FAST_QC`; its `enabled` setting is no longer used), the thresholds in `run_checks:`, `replicates: correlation_threshold`, and `dip_p_threshold` and `dip_min_percent` directly in `bmiq_downstream:` are read when the `FAST_QC` block does not have them.
 
 ### Figures
 
@@ -402,7 +418,7 @@ Every step saves its files in its own folder inside `data`, named like the scrip
 - `09_bmiq_downstream`:
   - BMIQ M values: `{study_name}_BMIQ_Mvalues_chunk{chunk}.rds`
   - Dip test: `{study_name}_BMIQ_dip_test_chunk{chunk}.csv`
-  - Replicate correlations (only with `replicates: enabled: true`): `{study_name}_BMIQ_replicate_correlations_chunk{chunk}.csv`
+  - Replicate correlations (only when the sample sheet has replicates): `{study_name}_BMIQ_replicate_correlations_chunk{chunk}.csv`
   - FraminghamPACE tables per chunk
   - Methods summary: `{study_name}_methods_summary.txt`
 
@@ -426,7 +442,7 @@ Validates the sample sheet and confirms that every sample has paired `_Red.idat`
 
 ### `01_create_targets_and_chunks.R`
 
-Creates the target manifest and assigns samples to chunks. If grouping columns are provided, related samples are kept in the same chunk where possible. With `replicates: enabled: true`, the samples of a replicate group are also always kept in the same chunk, so that every pair of replicates can be correlated. With `n_chunks: 1` there is a single chunk.
+Creates the target manifest and assigns samples to chunks. If grouping columns are provided, related samples are kept in the same chunk where possible. With FAST QC on and a replicate column in the sample sheet, the samples of a replicate group are also always kept in the same chunk, so that every pair of replicates can be correlated. With `n_chunks: 1` there is a single chunk.
 
 ### `02_load_rgset_chunks.R`
 
@@ -448,7 +464,7 @@ Noob-normalizes good-sample RGsets and saves chunk-level normalized `GenomicRati
 
 Runs the downstream modules that use Noob-normalized data before probe filtering, as enabled in the config: cell counts (FlowSorted.Blood.EPIC or FlowSorted.BloodExtended.EPIC), PC clocks and SystemsAge (methylCIPHER), and DunedinPACE. Each module writes its own table per chunk, and a module that fails gives a warning without stopping the others.
 
-The reference files for the PC clocks (about 2.1 GB) and SystemsAge (about 3.6 GB) are downloaded automatically into the `data/` folder of the repository the first time those modules run, so the first run needs an internet connection and disk space.
+The reference files for the PC clocks (about 2.1 GB) and SystemsAge (about 3.6 GB) are downloaded automatically into the `data` folder of the repository the first time those modules run, so the first run needs an internet connection and disk space.
 
 ### `07_probe_filter.R`
 
@@ -464,7 +480,7 @@ Works on the BMIQ-normalized betas:
 
 1. calculates M values (saved per chunk);
 2. runs the dip test of unimodality on the BMIQ betas of every sample (saved per chunk), when enabled. The null hypothesis is that the distribution is unimodal, so a p-value below `dip_p_threshold` means that the sample is non-unimodal. Methylation data are normally bimodal, so most samples are expected to be non-unimodal; a unimodal sample deserves a look;
-3. when `replicates: enabled: true`, calculates the Pearson correlation of the BMIQ betas (all probes) for every pair of samples in each replicate group (saved per chunk), and plots the correlation of every pair against the threshold (`FAST_QC: replicate_correlation_threshold`, 0.9 by default; pairs at or below it are flagged, not removed). A replicate that was removed by the sample QC is left out;
+3. when the sample sheet has replicates, calculates the Pearson correlation of the BMIQ betas (all probes) for every pair of samples in each replicate group (saved per chunk), and plots the correlation of every pair against the threshold (`FAST_QC: replicate_correlation_threshold`, 0.9 by default; pairs at or below it are flagged, not removed). A replicate that was removed by the sample QC is left out;
 4. runs FraminghamPACE (ElasticNet and Ridge), when enabled;
 5. merges all downstream results (cell counts, PC clocks, SystemsAge, DunedinPACE, FraminghamPACE) from all chunks into one table, `Derived_Variables/{study_name}_cell_composition_and_clocks.csv`;
 6. creates the summary figures;
@@ -515,7 +531,7 @@ The log of step 07 says so when the first applies, and the report shows the prob
 
 The array type (EPICv1, EPICv2 or 450k) is detected from the data, so it does not need to be set. `remove_cross_reactive` and `remove_polymorphic` act as one filter, because the probe lists contain both kinds of probe.
 
-For EPIC arrays, the pipeline includes Pidsley and McCartney probe lists under `data/probe_lists/`. These lists were published for EPICv1, so probes that exist only on EPICv2 are not covered by them. For 450k arrays, the config includes expected Chen and Benton filenames, but those source files still need to be added if running 450k data. The bespoke `ReliableProbeList.csv` is not included or used by this pipeline.
+For EPIC arrays, the pipeline includes Pidsley and McCartney probe lists under `data/probe_lists`. These lists were published for EPICv1, so probes that exist only on EPICv2 are not covered by them. For 450k arrays, the config includes expected Chen and Benton filenames, but those source files still need to be added if running 450k data. The bespoke `ReliableProbeList.csv` is not included or used by this pipeline.
 
 ## Logs
 

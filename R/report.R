@@ -195,7 +195,7 @@ collect_report_numbers <- function(config, chunks) {
   }, error = function(e) NULL)
   # ---- correlations between replicates (only when switched on; saved by step 09, one file per chunk) ----
   replicates <- tryCatch({
-    if (!replicates_enabled(config)) stop("replicates are not switched on")
+    if (!replicates_enabled(config)) stop("FAST QC is switched off")
     fs <- vapply(chunks, function(k) study_file(config, "BMIQ_replicate_correlations", chunk = k, ext = "csv"), character(1))
     fs <- fs[file.exists(fs)]
     if (length(fs)) {
@@ -280,7 +280,7 @@ collect_report_numbers <- function(config, chunks) {
             "IlluminaHumanMethylationEPICv2manifest", "IlluminaHumanMethylationEPICv2anno.20a1.hg38",
             "IlluminaHumanMethylationEPICmanifest", "IlluminaHumanMethylationEPICanno.ilm10b4.hg19",
             "IlluminaHumanMethylation450kmanifest", "IlluminaHumanMethylation450kanno.ilmn12.hg19",
-            "diptest", "ggplot2")
+            "diptest", "ggplot2", "rlang", "qs2")
   versions <- vapply(pkgs, function(p) {
     tryCatch(as.character(utils::packageVersion(p)), error = function(e) NA_character_)
   }, character(1))
@@ -393,13 +393,11 @@ compute_run_checks <- function(config, dip, replicates, acceptance = NULL) {
   name <- "Correlation between replicates (BMIQ betas)"
   # no replicates is a failed check, not a skipped one: the run goes on to the end, and the report says that the
   # replicates are missing
-  if (!replicates_enabled(config)) {
+  if (is.null(replicates) || !isTRUE(replicates$n_pairs > 0)) {
     add_check(name, rule, "no replicates", "FAILED",
-              reason = "no replicates were checked: replicates: enabled is false, so the study has no replicate samples (to check them, mark the replicates in the sample sheet and set replicates: enabled: true)",
-              section = "Replicates")
-  } else if (is.null(replicates) || !isTRUE(replicates$n_pairs > 0)) {
-    add_check(name, rule, "no replicate pairs", "FAILED",
-              reason = "no replicate correlations were calculated: no pair of replicates was found in the sample sheet (or the calculation failed: see the log)",
+              reason = paste0("no replicates were found: the sample sheet column(s) ", paste(rs$group_cols, collapse = " + "),
+                              " are missing, or no value in them is shared by two or more samples (to check replicates, mark them in the sample sheet; ",
+                              "or the calculation failed: see the log)"),
               section = "Replicates")
   } else {
     ok <- replicates$n_below == 0
@@ -727,7 +725,7 @@ rp_lines <- function(lines, y, fontsize = 8.5, col = RP$dark) {
 }
 
 # A row of boxes with a big number. cards: list of list(label, value, note). Returns the new y.
-rp_cards <- function(cards, y, height = 0.085) {
+rp_cards <- function(cards, y, height = 0.062) {
   n   <- length(cards)
   gap <- 0.02
   w   <- ((RP_X1 - RP_X0) - gap * (n - 1)) / n
@@ -735,21 +733,21 @@ rp_cards <- function(cards, y, height = 0.085) {
   for (i in seq_len(n)) {
     x <- RP_X0 + (i - 1) * (w + gap)
     value <- as.character(cards[[i]]$value)
-    size  <- max(9, min(17, 17 * inner / rp_text_width(value, 17, "bold")))
+    size  <- max(9, min(15, 15 * inner / rp_text_width(value, 15, "bold")))
     grid::grid.rect(x = x, y = y, width = w, height = height, just = c("left", "top"),
                     gp = grid::gpar(fill = RP$light, col = NA))
     grid::grid.rect(x = x, y = y, width = 0.006, height = height, just = c("left", "top"),
                     gp = grid::gpar(fill = RP$blue, col = NA))
-    grid::grid.text(cards[[i]]$label, x = x + 0.02, y = y - 0.012, just = c("left", "top"),
-                    gp = grid::gpar(fontsize = 8, col = RP$grey))
-    grid::grid.text(value, x = x + 0.02, y = y - 0.030, just = c("left", "top"),
+    grid::grid.text(cards[[i]]$label, x = x + 0.02, y = y - 0.008, just = c("left", "top"),
+                    gp = grid::gpar(fontsize = 7.5, col = RP$grey))
+    grid::grid.text(value, x = x + 0.02, y = y - 0.021, just = c("left", "top"),
                     gp = grid::gpar(fontsize = size, fontface = "bold", col = RP$dark))
     if (!is.null(cards[[i]]$note)) {
-      grid::grid.text(cards[[i]]$note, x = x + 0.02, y = y - 0.066, just = c("left", "top"),
-                      gp = grid::gpar(fontsize = 7.5, col = RP$grey))
+      grid::grid.text(cards[[i]]$note, x = x + 0.02, y = y - 0.045, just = c("left", "top"),
+                      gp = grid::gpar(fontsize = 7, col = RP$grey))
     }
   }
-  y - height - 0.025
+  y - height - 0.018
 }
 
 # A table with a coloured header and light rows. Columns named in `wrap` are wrapped at that
@@ -933,8 +931,9 @@ rp_add_status_col <- function(df, rows, status) {
   df
 }
 
-# Banner under the title: FAST QC RUN STATUS: PASSED or FAILED. If the run failed, it says which check failed, why,
-# and on which page of the report the check is shown. Returns the new y.
+# Banner under the title: FAST QC RUN STATUS: PASSED or FAILED, with one line of text. If the run failed, the banner
+# only gives the rule and sends the reader to the list of run checks below, which shows each check with its result,
+# its PASSED / FAILED label and its page (this saves space on the page). Returns the new y.
 rp_run_status_banner <- function(nums, toc, y) {
   rc <- nums$run_checks
   if (is.null(rc)) return(y)
@@ -942,28 +941,16 @@ rp_run_status_banner <- function(nums, toc, y) {
   cols <- rp_check_colours()
   col  <- if (rc$status %in% names(cols)) cols[[rc$status]] else RP$grey
   lines <- if (rc$status == "FAILED") {
-    f <- ck[ck$status == "FAILED", , drop = FALSE]
-    # at most 3 failed checks are explained here (the page has no room for more); all are in the table below
-    shown  <- seq_len(min(nrow(f), 3))
-    pieces <- lapply(shown, function(i) {
-      pg <- rp_section_page(f$section[i], toc)
-      strwrap(paste0("- ", f$check[i], ": ", f$reason[i], ".",
-                     if (!is.na(pg)) paste0(" See page ", pg, " (", f$section[i], ") of this report.")),
-              width = 100, exdent = 2)
-    })
-    c(paste0("Warning: ", nrow(f), " of the run checks failed, so the results of this run need to be checked:"),
-      unlist(pieces),
-      if (nrow(f) > 3) paste0("... and ", nrow(f) - 3, " more failed check(s): see the list of run checks below."))
-  } else if (rc$status == "PASSED") {
-    paste0(sum(ck$status == "PASSED"), " run check(s) passed",
-           if (any(ck$status == "NOT RUN")) paste0(", ", sum(ck$status == "NOT RUN"), " not run"), " (see the list below).")
+    "The run is FAILED if at least one run check fails (see below for details)."
   } else {
-    "None of the run checks could be done (see the list below)."
+    first <- if (rc$status == "PASSED") {
+      paste0(sum(ck$status == "PASSED"), " run check(s) passed",
+             if (any(ck$status == "NOT RUN")) paste0(", ", sum(ck$status == "NOT RUN"), " not run"), " (see the list below).")
+    } else {
+      "None of the run checks could be done (see the list below)."
+    }
+    paste(first, "The run is FAILED if at least one run check fails.")
   }
-  # the rule, in every state of the box: on the same line as the sentence when there is only one short
-  # line (passed, or nothing checked), on its own line below the list of failed checks otherwise
-  rule_note <- "The run is FAILED if at least one run check fails."
-  if (rc$status == "FAILED") lines <- c(lines, rule_note) else lines <- paste(lines, rule_note)
   lh <- 8.5 * 1.5 / 72 / RP_H
   h  <- 0.048 + length(lines) * lh
   grid::grid.rect(x = RP_X0, y = y, width = RP_X1 - RP_X0, height = h, just = c("left", "top"),
@@ -999,35 +986,52 @@ rp_contents_row_height <- function(fontsize = 7.5) {
   fontsize * 1.3 / 72 / RP_H + 2 * fontsize * 0.45 / 72 / RP_H     # the same row height as rp_table()
 }
 
-rp_contents <- function(toc, y, fontsize = 7.5) {
+# Draws the contents. ncol = 1 is one block. With ncol = 2 or 3 the list is split into that many blocks side by
+# side (the first rows in the first block, and so on), each with its own header bar: used when one block does
+# not fit on the page.
+rp_contents <- function(toc, y, fontsize = 7.5, ncol = 1) {
   n    <- nrow(toc)
   rh   <- rp_contents_row_height(fontsize)
   vpad <- fontsize * 0.45 / 72 / RP_H
   pad  <- 0.07 / RP_W                                  # 0.07 inch, as in rp_table()
-  w    <- min(RP_X1 - RP_X0, RP_CONTENTS_WIDTH / RP_W)   # a narrow block: the page numbers stay close to the names
-  xr   <- RP_X0 + w                                      # its right edge
-  # the header bar
-  grid::grid.rect(x = RP_X0, y = y, width = w, height = rh, just = c("left", "top"),
-                  gp = grid::gpar(fill = RP$blue, col = NA))
-  grid::grid.text("Contents", x = RP_X0 + pad, y = y - vpad, just = c("left", "top"),
-                  gp = grid::gpar(fontsize = fontsize, fontface = "bold", col = "white"))
-  grid::grid.text("Page", x = xr - pad, y = y - vpad, just = c("right", "top"),
-                  gp = grid::gpar(fontsize = fontsize, fontface = "bold", col = "white"))
-  y <- y - rh
-  for (i in seq_len(n)) {
-    # every second row is light blue, over the whole width
-    if (i %% 2 == 0) {
-      grid::grid.rect(x = RP_X0, y = y, width = w, height = rh, just = c("left", "top"),
-                      gp = grid::gpar(fill = RP$light, col = NA))
-    }
-    grid::grid.text(as.character(toc$Section[i]), x = RP_X0 + pad, y = y - vpad, just = c("left", "top"),
-                    gp = grid::gpar(fontsize = fontsize, col = RP$dark))
-    grid::grid.text(as.character(toc$Page[i]), x = xr - pad, y = y - vpad, just = c("right", "top"),
-                    gp = grid::gpar(fontsize = fontsize, col = RP$dark))
+  gap  <- 0.03                                         # between the blocks, as a fraction of the page width
+  # a narrow block: the page numbers stay close to the names
+  w    <- min(RP_CONTENTS_WIDTH / RP_W, ((RP_X1 - RP_X0) - gap * (ncol - 1)) / ncol)
+  per  <- ceiling(n / ncol)                            # rows in the first (longest) block
+  y_start <- y
+  y_end   <- y
+  for (k in seq_len(ncol)) {
+    first <- (k - 1) * per + 1
+    if (first > n) break
+    rows <- first:min(k * per, n)
+    x0   <- RP_X0 + (k - 1) * (w + gap)                # left and right edge of this block
+    xr   <- x0 + w
+    y    <- y_start
+    # the header bar
+    grid::grid.rect(x = x0, y = y, width = w, height = rh, just = c("left", "top"),
+                    gp = grid::gpar(fill = RP$blue, col = NA))
+    grid::grid.text("Contents", x = x0 + pad, y = y - vpad, just = c("left", "top"),
+                    gp = grid::gpar(fontsize = fontsize, fontface = "bold", col = "white"))
+    grid::grid.text("Page", x = xr - pad, y = y - vpad, just = c("right", "top"),
+                    gp = grid::gpar(fontsize = fontsize, fontface = "bold", col = "white"))
     y <- y - rh
+    for (j in seq_along(rows)) {
+      i <- rows[j]
+      # every second row is light blue, over the whole width of the block
+      if (j %% 2 == 0) {
+        grid::grid.rect(x = x0, y = y, width = w, height = rh, just = c("left", "top"),
+                        gp = grid::gpar(fill = RP$light, col = NA))
+      }
+      grid::grid.text(as.character(toc$Section[i]), x = x0 + pad, y = y - vpad, just = c("left", "top"),
+                      gp = grid::gpar(fontsize = fontsize, col = RP$dark))
+      grid::grid.text(as.character(toc$Page[i]), x = xr - pad, y = y - vpad, just = c("right", "top"),
+                      gp = grid::gpar(fontsize = fontsize, col = RP$dark))
+      y <- y - rh
+    }
+    grid::grid.lines(x = c(x0, xr), y = y, gp = grid::gpar(col = "grey70", lwd = 0.8))
+    if (k == 1) y_end <- y                             # the first block is the longest
   }
-  grid::grid.lines(x = c(RP_X0, xr), y = y, gp = grid::gpar(col = "grey70", lwd = 0.8))
-  y - 0.012
+  y_end - 0.012
 }
 
 # ---- page 1: overview ----
@@ -1094,14 +1098,12 @@ rp_page_overview <- function(config, nums, page, n_pages, toc = NULL) {
 
   # ---- what the next pages show ----
   if (!is.null(toc) && nrow(toc)) {
-    # the columns Contents and Page (each page says in its header what it shows); left out if the page has
-    # no room for it (many failed checks)
-    needed <- (nrow(toc) + 1) * rp_contents_row_height() + 0.02          # the header bar and the rows
-    if (y - needed > 0.06) {
-      y <- rp_contents(toc, y)
-    } else {
-      y <- rp_lines("The list of the pages is left out because there is no room for it here.", y, fontsize = 8, col = RP$grey)
-    }
+    # the columns Contents and Page (each page says in its header what it shows). It is always shown: if one
+    # block does not fit under the run checks (many failed checks), it is split into 2 or 3 blocks side by side
+    ncol <- 1
+    needed <- function(k) (ceiling(nrow(toc) / k) + 1) * rp_contents_row_height() + 0.02   # the header bar and the rows
+    while (ncol < 3 && y - needed(ncol) <= 0.06) ncol <- ncol + 1
+    y <- rp_contents(toc, y, ncol = ncol)
   }
   invisible(NULL)
 }

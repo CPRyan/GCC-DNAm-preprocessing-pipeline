@@ -11,8 +11,11 @@ manifest <- create_chunk_assignments(
   n_chunks = n_chunks,
   grouping_cols = config$chunking$grouping_cols,
   seed = as.integer(config$chunking$seed %||% 123),
-  # with replicates switched on, the samples of a replicate group stay in the same chunk
-  replicate_cols = if (replicate_settings(config)$enabled) replicate_settings(config)$group_cols
+  # with FAST QC on and the replicate column(s) in the sample sheet, the samples of a replicate group stay in the
+  # same chunk
+  replicate_cols = if (replicate_settings(config)$enabled && has_replicate_columns(manifest, replicate_settings(config)$group_cols)) {
+    replicate_settings(config)$group_cols
+  }
 )
 
 utils::write.csv(manifest, targets_file(config), row.names = FALSE)

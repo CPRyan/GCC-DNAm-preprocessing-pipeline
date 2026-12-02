@@ -175,6 +175,10 @@ export_replicate_correlations <- function(config, chunks, suffix = "") {
   tbl <- do.call(rbind, lapply(files[found], utils::read.csv, stringsAsFactors = FALSE, check.names = FALSE,
                                colClasses = c(replicate_group = "character", sample_1 = "character",
                                               sample_2 = "character", correlation = "numeric")))
+  if (!nrow(tbl)) {   # a study without replicates: no table (the run check says so)
+    message("Replicate correlations: no pair of replicates in the sample sheet, so no table was made")
+    return(invisible(NULL))
+  }
 
   # the sample name (Sample_Name) and the IDATid of both samples, like the other tables
   id_col   <- config$sample_sheet$sample_id_col %||% "IDATid"

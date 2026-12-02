@@ -9,10 +9,10 @@
 study_name: Enter_here_your_study_name       # used in the name of every output file
 
 paths:
-  # Use full paths: no "~" and no relative paths.
-  idat_dir: /full/path/to/idats                  # folder with the .idat files (subfolders are searched)
-  sample_sheet: /full/path/to/sample_sheet.csv   # your sample sheet (columns: see the README)
-  output_dir: /full/path/to/output               # results go here; the subfolders data/ (a folder for each step, and FAST_qc_output/ inside), figures/ and logs/ are created for you
+  # Use full paths: no "~", no relative paths, and no "/" at the end.
+  idat_dir: /full/path/to/idats                  # folder with the .idat files (subfolders are searched). E.g. "/home/user/idats"
+  sample_sheet: /full/path/to/sample_sheet.csv   # your sample sheet (columns: see the README). E.g. "/home/user/sample_sheet.csv"
+  output_dir: /full/path/to/output               # results go here; the subfolders data (a folder for each step, and FAST_qc_output inside), figures and logs are created for you. E.g. "/home/user/output"
 
 
 # ==============================================================================
@@ -36,16 +36,6 @@ chunking:
   grouping_cols:                         # samples with the same value stay in the same chunk
     - SubjectID                          # no SubjectID in your sheet? delete this line and the one above
   seed: 123
-
-# ---- Replicates -----------------------------------------------------------------------
-# If your study has replicates, the pipeline can correlate the BMIQ betas of every pair of replicates
-# Note: A group of three replicates gives three pairs (etc.)
-# Mark the replicates in the sample sheet: samples that are replicates of each other have the same value
-# in the column below; samples that are not replicated have an empty value.
-replicates:
-  enabled: false                         # true = correlate the replicates in step 09 (off by default; it is a check of FAST QC, so it also needs FAST_QC: enabled: true). With FAST QC on and no replicates, the run goes to the end and is marked FAILED: the replicates are missing
-  group_cols:                            # sample sheet column(s) that identify a group of replicates
-    - Replicate_Group                     # the replicates of one sample must have the same value here
 
 # ---- Which results to calculate on the Noob-normalized data --------------------------
 noob_downstream:
@@ -110,7 +100,7 @@ probe_filtering:
   bead_fail_fraction: 0.05               # judged on the samples of each chunk
   detection_p_threshold: 0.05
   detection_p_fail_fraction: 0.01        # judged on the samples of each chunk
-  cross_reactive_files:                  # probe lists in data/probe_lists/
+  cross_reactive_files:                  # probe lists in data/probe_lists
     epic_pidsley: 13059_2016_1066_MOESM1_ESM.csv
     epic_mccartney_cpg: 1-s2.0-S221359601630071X-mmc2.txt
     epic_mccartney_noncpg: 1-s2.0-S221359601630071X-mmc3.txt
@@ -146,11 +136,14 @@ FAST_QC:
   detection_p_min_percent: 95            # ... in at least this % of the samples
   dip_p_threshold: 0.05                  # a sample with a dip test p-value below this is called non-unimodal
   dip_min_percent: 95                    # the run is marked FAILED if fewer than this % of the samples are non-unimodal
+  replicates:                            # the correlation between replicates is part of FAST QC. Mark the replicates in the sample sheet: samples that are replicates of each other have the same value in the column below, and samples that are not replicated have an empty value (a group of three replicates gives three pairs). A sample sheet without replicates fails this check: the run goes to the end and is marked FAILED, the replicates are missing
+    group_cols:                          # sample sheet column(s) that identify a group of replicates
+      - Replicate_Group                  # the replicates of one sample must have the same value here
   replicate_correlation_threshold: 0.9   # a pair of replicates with a Pearson correlation above this passes (blue in the plot); the others are flagged (dark red). Nothing is removed
   control_pca_variance_percent: 80       # information only (does not decide if the run passes): the number of control-probe PCs that explain at least this % of the variance is shown in the report
   plots:                                 # each plot can be switched off; `plots: false` switches all off
     probe_pass_rate: true                # probe QC pass rate, all chunks together and each chunk
     bead_count: true                     # mean bead count of every sample
     detection_pvalue: true               # average detection p-value of every sample
-    replicate_correlations: true         # correlation of every pair of replicates (only with replicates: enabled)
+    replicate_correlations: true         # correlation of every pair of replicates (only when the sample sheet has replicates)
     control_probes_pca: true             # variance explained by the control-probe PCs
