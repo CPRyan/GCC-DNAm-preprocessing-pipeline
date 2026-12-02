@@ -17,7 +17,7 @@ merge_groups_by_key <- function(groups, key) {
 }
 
 # Assigns every sample to a chunk. Samples with the same value in grouping_cols stay together.
-# replicate_cols (only when replicates are switched on in the config): the samples of one replicate
+# replicate_cols (only when FAST QC is on and the sample sheet has the replicate column(s)): the samples of one replicate
 # group also stay together, so that every pair of replicates is in one chunk, where step 09 correlates it.
 create_chunk_assignments <- function(manifest, n_chunks = 1, grouping_cols = NULL, seed = 123,
                                      replicate_cols = NULL) {

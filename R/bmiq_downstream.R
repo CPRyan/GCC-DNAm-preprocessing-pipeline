@@ -3,7 +3,7 @@
 # table and figures then cover that chunk only (file names end in _chunkN).
 #   0. M values from the BMIQ betas          (per chunk, saved per chunk)
 #   0b. dip test of unimodality of each sample's BMIQ betas (per chunk; one table in FAST_qc_output)
-#   0c. Pearson correlation between replicates (optional, `replicates: enabled: true`; per chunk;
+#   0c. Pearson correlation between replicates (part of FAST QC, when the sample sheet has replicates; per chunk;
 #       one table and a summary in FAST_qc_output)
 #   1. FraminghamPACE on the BMIQ betas      (per chunk, saved per chunk)
 #   2. merge of all downstream outputs into ONE table (cell_composition_and_clocks, in Derived_Variables)
@@ -266,8 +266,8 @@ dip_test_summary_table <- function(tbl) {
 }
 
 # ---------- 0c. REPLICATE CORRELATIONS (BMIQ betas) ---------------------------
-# Optional: switched on with `replicates: enabled: true` in the config (off by default).
-# Samples with the same value in the replicate column(s) of the sample sheet (`replicates: group_cols`,
+# Part of FAST QC: made whenever FAST QC is on (the sample sheet decides if there are any replicates).
+# Samples with the same value in the replicate column(s) of the sample sheet (`FAST_QC: replicates: group_cols`,
 # default Replicate_Group) are replicates of each other. For every replicate group, the Pearson
 # correlation of the BMIQ betas (all probes of the chunk) is calculated for every pair of samples:
 # a group of three samples gives the pairs 1-2, 1-3 and 2-3.
@@ -307,6 +307,15 @@ calculate_replicate_correlations <- function(config, chunk) {
   rs       <- replicate_settings(config)
   betas    <- readRDS(bmiq_betas_file(config, chunk))
   manifest <- read_chunk_assignments(config)
+  file     <- study_file(config, "BMIQ_replicate_correlations", chunk = chunk, ext = "csv")
+
+  # a sample sheet without the replicate column(s): no replicates (the run check says so)
+  if (!has_replicate_columns(manifest, rs$group_cols)) {
+    message("Replicate correlations (chunk ", chunk, "): the sample sheet has no column ",
+            paste(rs$group_cols, collapse = " + "), ", so there are no replicates")
+    utils::write.csv(replicate_correlations(betas, rep(NA_character_, ncol(betas))), file, row.names = FALSE)
+    return(invisible(file))
+  }
   key      <- replicate_group_key(manifest, rs$group_cols)
   groups   <- key[match(colnames(betas), manifest$sample_id)]
 
@@ -370,7 +379,6 @@ calculate_replicate_correlations <- function(config, chunk) {
             "to keep the replicates in the same chunk.", call. = FALSE)
   }
 
-  file <- study_file(config, "BMIQ_replicate_correlations", chunk = chunk, ext = "csv")
   utils::write.csv(res, file, row.names = FALSE)
   invisible(file)
 }
@@ -890,7 +898,7 @@ run_downstream_summary <- function(config, chunks, suffix = "") {
     if (is.list(f)) figs <- c(figs, f)
   }
   # the plots of FAST QC (they have their own `plots` setting in FAST_QC, and need FAST_QC: enabled: true):
-  # the correlations between replicates (only when replicates are on), read from the per-chunk files ...
+  # the correlations between replicates (read from the per-chunk files; no pair of replicates, no plot) ...
   if (replicates_enabled(config) && fast_qc_plot_wanted(config, "replicate_correlations")) {
     f <- run_safely("Replicate correlation plot", plot_replicate_correlations(config, chunks, suffix))
     if (is.list(f)) figs <- c(figs, f)
@@ -908,7 +916,7 @@ run_downstream_summary <- function(config, chunks, suffix = "") {
   if (dip_test_enabled(config)) {
     run_safely("BMIQ dip test table (all chunks)", export_dip_test(config, chunks, suffix))
   }
-  # the correlations between replicates, in FAST_qc_output (part of FAST QC; they also need replicates: enabled: true)
+  # the correlations between replicates, in FAST_qc_output (part of FAST QC; not made when there is no pair of replicates)
   if (replicates_enabled(config)) {
     run_safely("BMIQ replicate correlation table (all chunks)", export_replicate_correlations(config, chunks, suffix))
   }

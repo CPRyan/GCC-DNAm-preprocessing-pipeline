@@ -120,19 +120,22 @@ load_and_validate_manifest <- function(config) {
   manifest
 }
 
-# ---- Replicates (optional) ---------------------------------------------------------------
-# Some studies include replicates: the same sample measured more than once. With
-# `replicates: enabled: true` in the config, step 09 correlates the BMIQ betas of every pair of
-# replicates. The replicates are marked in the sample sheet: samples that are replicates of each
-# other have the same value in the column `Replicate_Group` (or in the columns listed in
-# `replicates: group_cols`, all of which must match). A sample that is not replicated has an
-# empty value.
-# `FAST_QC: replicate_correlation_threshold` (default 0.9; an older config can have it in `replicates:
-# correlation_threshold`): a pair of replicates with a Pearson correlation above it passes (blue in the plot);
-# the others are flagged (dark red). Nothing is removed because of it.
+# ---- Replicates ---------------------------------------------------------------------------
+# The correlation between replicates (the same sample measured more than once) is a check of FAST QC: whenever
+# `FAST_QC: enabled` is true, step 09 correlates the BMIQ betas of every pair of replicates. The sample sheet decides
+# if there are any: samples that are replicates of each other have the same value in the column `Replicate_Group`
+# (or in the columns listed in `FAST_QC: replicates: group_cols`, all of which must match). A sample that is not
+# replicated has an empty value. A sample sheet without replicates (no such column, or no value shared by two or more
+# samples) fails the replicate check: the run goes to the end and is marked FAILED, the replicates are missing.
+# `FAST_QC: replicate_correlation_threshold` (default 0.9): a pair of replicates with a Pearson correlation
+# above it passes (blue in the plot); the others are flagged (dark red). Nothing is removed because of it.
+# An older config can have the block `replicates:` at the top level of the config (with `group_cols` and
+# `correlation_threshold`): it is still read when the `FAST_QC` block does not have them. Its `enabled` is not used.
 replicate_settings <- function(config) {
-  opts      <- config$replicates %||% list()
-  enabled   <- isTRUE(opts$enabled)
+  x    <- fast_qc_block(config)
+  opts <- (if (is.list(x)) x[["replicates"]]) %||% config$replicates %||% list()
+  if (!is.list(opts)) opts <- list()
+  enabled   <- fast_qc_enabled(config)   # the replicates are checked whenever FAST QC is on
   threshold <- suppressWarnings(as.numeric(fast_qc_value(config, "replicate_correlation_threshold", opts$correlation_threshold, 0.9)))
   if (enabled && (length(threshold) != 1 || is.na(threshold) || threshold <= 0 || threshold >= 1)) {
     stop("FAST_QC: replicate_correlation_threshold must be a number between 0 and 1", call. = FALSE)
@@ -144,13 +147,16 @@ replicate_settings <- function(config) {
   )
 }
 
+# Does the sample sheet have the replicate column(s)?
+has_replicate_columns <- function(manifest, group_cols) all(group_cols %in% colnames(manifest))
+
 # One label per sample: the value(s) of the replicate column(s), pasted together. NA for a sample
 # with an empty value in any of these columns (a sample that has no replicates).
 replicate_group_key <- function(manifest, group_cols) {
   missing_cols <- setdiff(group_cols, colnames(manifest))
   if (length(missing_cols)) {
     stop("Replicate column(s) missing from the sample sheet: ", paste(missing_cols, collapse = ", "),
-         ". Add the column(s), or set replicates: enabled to false in the config.", call. = FALSE)
+         ". Add the column(s) and mark the replicates in them.", call. = FALSE)
   }
   values <- lapply(group_cols, function(col) trimws(as.character(manifest[[col]])))
   blank  <- Reduce(`|`, lapply(values, function(v) is.na(v) | !nzchar(v)))
@@ -159,17 +165,24 @@ replicate_group_key <- function(manifest, group_cols) {
   key
 }
 
-# Checks the replicate columns (only when replicates are switched on) and reports the groups
+# Checks the replicate columns (only when FAST QC is on) and reports the groups
 check_replicate_groups <- function(manifest, config) {
   rs <- replicate_settings(config)
   if (!rs$enabled) return(invisible(NULL))
 
-  key   <- replicate_group_key(manifest, rs$group_cols)   # stops if a column is missing
+  cols <- paste(rs$group_cols, collapse = " + ")
+  if (!has_replicate_columns(manifest, rs$group_cols)) {
+    warning("The sample sheet has no replicate column ", cols, ", so the study has no replicates: the replicate check of ",
+            "FAST QC will fail (the run still goes to the end and is marked FAILED). To check replicates, add the ",
+            "column and mark the replicates in it.", call. = FALSE)
+    return(invisible(NULL))
+  }
+  key   <- replicate_group_key(manifest, rs$group_cols)
   sizes <- table(key)
-  cols  <- paste(rs$group_cols, collapse = " + ")
   if (!any(sizes > 1)) {
-    warning("replicates: enabled is true, but no replicate group in the sample sheet column(s) ", cols,
-            " has more than one sample, so no replicate correlations can be calculated.", call. = FALSE)
+    warning("No replicate group in the sample sheet column(s) ", cols, " has more than one sample, so the study has ",
+            "no replicates: the replicate check of FAST QC will fail (the run still goes to the end and is marked FAILED).",
+            call. = FALSE)
     return(invisible(NULL))
   }
   message("Replicates (", cols, "): ", sum(sizes > 1), " group(s) with more than one sample (",

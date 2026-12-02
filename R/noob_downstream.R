@@ -176,10 +176,106 @@ estimate_cell_counts <- function(config, chunk, reference) {
   invisible(file)
 }
 
+# PC clocks and SystemsAge need the methylCIPHER of HigginsChenLab (see the README, step 1). The older version of
+# MorganLevineLab also says 0.2.0, but it does not have these functions. Stop at once, with a clear message,
+# before the large data files are downloaded.
+require_methylcipher_function <- function(fun) {
+  require_package("methylCIPHER")
+  if (!fun %in% getNamespaceExports("methylCIPHER")) {
+    d   <- utils::packageDescription("methylCIPHER")
+    src <- if (!is.null(d$RemoteUsername)) paste0(d$RemoteUsername, "/", d$RemoteRepo) else "unknown source"
+    stop("The installed methylCIPHER (version ", d$Version, ", from ", src, ") has no function ", fun,
+         ". Install the version given in the README (step 1: HigginsChenLab/methylCIPHER) and restart R", call. = FALSE)
+  }
+  require_rlang_for_methylcipher()
+}
+
+# The methylCIPHER version given in the README compares rlang::hash() of its data with fixed values. rlang 1.3.0 changed
+# all hash values, so with rlang 1.3.0 or newer the PC clocks and SystemsAge fail with "Data integrity check failed",
+# although the data files are fine. Stop at once, with a clear message, before the large data file is downloaded or
+# read. Only for that methylCIPHER version: a newer one may have changed its check.
+METHYLCIPHER_HASH_CHECK_SHA <- "19b12296b0d7eb7055a97d068064df635f44ce3e"
+require_rlang_for_methylcipher <- function() {
+  v <- utils::packageVersion("rlang")
+  sha <- utils::packageDescription("methylCIPHER")$RemoteSha
+  if (v >= "1.3.0" && identical(sha, METHYLCIPHER_HASH_CHECK_SHA)) {
+    stop("rlang ", as.character(v), " is installed, but the data check of this methylCIPHER version needs an rlang older ",
+         "than 1.3.0 (rlang 1.3.0 changed all hash values, so the check fails although the data files are fine). ",
+         "See the README (Step 1, notes: PC clocks and SystemsAge), or switch off pc_clocks and systems_age in the config",
+         call. = FALSE)
+  }
+}
+
+# ---------- PC CLOCKS AND SYSTEMSAGE WITH AN OLDER rlang ----------------------
+# With rlang 1.3.0 or newer the data check of methylCIPHER fails (see above), but the cell counts need the newer rlang
+# (a package they load requires it), and one R process has only one rlang. So with rlang 1.3.0 or newer, the PC clocks
+# and SystemsAge run in a second R process that has an older rlang first in its library path. The older rlang is
+# installed the first time it is needed, into local_data/rlang_<version> of the pipeline folder (not tracked by git);
+# everything else keeps the rlang of the user. Needs internet and a C compiler the first time (rlang is built from source).
+CLOCKS_RLANG_VERSION <- "1.2.0"
+
+methylcipher_sha <- function() {
+  tryCatch(suppressWarnings(utils::packageDescription("methylCIPHER"))[["RemoteSha"]], error = function(e) NULL)
+}
+
+clocks_need_older_rlang <- function() {
+  utils::packageVersion("rlang") >= "1.3.0" && identical(methylcipher_sha(), METHYLCIPHER_HASH_CHECK_SHA)
+}
+
+# The folder with the older rlang (installed here the first time)
+older_rlang_library <- function(config) {
+  lib <- config_path(config, "local_data", paste0("rlang_", CLOCKS_RLANG_VERSION))
+  installed <- function() tryCatch(as.character(utils::packageVersion("rlang", lib.loc = lib)), error = function(e) "")
+  if (!identical(installed(), CLOCKS_RLANG_VERSION)) {
+    message("Installing rlang ", CLOCKS_RLANG_VERSION, " into ", lib, " (used only for the PC clocks and SystemsAge)")
+    require_package("remotes")
+    dir.create(lib, recursive = TRUE, showWarnings = FALSE)
+    try(remotes::install_version("rlang", version = CLOCKS_RLANG_VERSION, lib = lib, type = "source",
+                                 repos = "https://cloud.r-project.org", upgrade = "never", quiet = TRUE), silent = TRUE)
+    if (!identical(installed(), CLOCKS_RLANG_VERSION)) {
+      stop("Could not install rlang ", CLOCKS_RLANG_VERSION, " into ", lib, " (internet and a C compiler are needed). ",
+           "See the README (Step 1, notes: rlang), or switch off pc_clocks and systems_age in the config", call. = FALSE)
+    }
+  }
+  lib
+}
+
+# Runs one module (the name of its function) for one chunk in a new R process that uses the older rlang. The output of
+# the process is written to the log of the step.
+run_in_older_rlang <- function(config, chunk, fun_name) {
+  lib         <- older_rlang_library(config)
+  root        <- config$.pipeline_root
+  config_file <- tempfile("config_", fileext = ".rds")
+  script      <- tempfile("clocks_", fileext = ".R")
+  on.exit(unlink(c(config_file, script)), add = TRUE)
+  saveRDS(config, config_file)
+  writeLines(c(
+    sprintf("source(%s)", deparse(file.path(root, "R", "bootstrap.R"))),
+    sprintf("source_pipeline_R(%s)", deparse(root)),
+    sprintf("config <- readRDS(%s)", deparse(config_file)),
+    sprintf("%s(config, %d)", fun_name, as.integer(chunk))
+  ), script)
+
+  # R_LIBS puts the older rlang first in the library path of the new process (the old value is put back afterwards)
+  old_libs <- Sys.getenv("R_LIBS", unset = NA)
+  on.exit(if (is.na(old_libs)) Sys.unsetenv("R_LIBS") else Sys.setenv(R_LIBS = old_libs), add = TRUE)
+  Sys.setenv(R_LIBS = paste(c(lib, if (!is.na(old_libs) && nzchar(old_libs)) old_libs), collapse = .Platform$path.sep))
+
+  out    <- suppressWarnings(system2(file.path(R.home("bin"), "Rscript"), shQuote(script), stdout = TRUE, stderr = TRUE))
+  status <- attr(out, "status")
+  for (line in out) message(line)
+  if (!is.null(status) && status != 0) {
+    err <- grep("^Error", out, value = TRUE)
+    stop(if (length(err)) err[[1]] else paste0("the R process with rlang ", CLOCKS_RLANG_VERSION, " stopped (status ", status, ")"),
+         call. = FALSE)
+  }
+  invisible(NULL)
+}
+
 # ---------- PC CLOCKS ---------------------------------------------------------
 run_pc_clocks_noob <- function(config, chunk) {
   require_package("minfi")
-  require_package("methylCIPHER")
+  require_methylcipher_function("calcPCClocks")
   
   # download PCClocks_data.qs2 (2.1 GB) if missing or incomplete
   pc_file <- config_path(config, config$paths$PCClock_data)
@@ -218,7 +314,7 @@ run_pc_clocks_noob <- function(config, chunk) {
 # ---------- SystemsAge --------------------------------------------------------
 run_systems_age_noob <- function(config, chunk) {
   require_package("minfi")
-  require_package("methylCIPHER")
+  require_methylcipher_function("calcSystemsAge")
   
   # download SystemsAge_data.qs2 (3.6 GB) if missing or incomplete
   sa_file <- config_path(config, config$paths$SystemsAge_data)
@@ -295,8 +391,18 @@ run_noob_downstream <- function(config, chunk) {
   cell_ref <- if (run_cells) normalize_cell_reference(opts$cell_reference) else NULL
   
   if (run_cells)       safe(CELL_REFERENCES[[cell_ref]]$label, estimate_cell_counts(config, chunk, cell_ref))
-  if (run_PCclocks)    safe("PC clocks",    run_pc_clocks_noob(config, chunk))
-  if (run_systemsage)  safe("SystemsAge",   run_systems_age_noob(config, chunk))
+  # with rlang 1.3.0 or newer, the PC clocks and SystemsAge run in a separate R process with an older rlang (see above)
+  older_rlang <- (run_PCclocks || run_systemsage) && clocks_need_older_rlang()
+  if (older_rlang) {
+    message("rlang ", as.character(utils::packageVersion("rlang")), " is installed: the PC clocks and SystemsAge run in a ",
+            "separate R process with rlang ", CLOCKS_RLANG_VERSION, " (see the README, Step 1)")
+  }
+  run_clock <- function(fun_name) {
+    if (older_rlang) run_in_older_rlang(config, chunk, fun_name) else get(fun_name, mode = "function")(config, chunk)
+  }
+  
+  if (run_PCclocks)    safe("PC clocks",    run_clock("run_pc_clocks_noob"))
+  if (run_systemsage)  safe("SystemsAge",   run_clock("run_systems_age_noob"))
   if (run_dunedinpace) safe("DunedinPACE",  run_dunedinpace_noob(config, chunk))
   invisible(NULL)
 }

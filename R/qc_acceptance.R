@@ -235,7 +235,7 @@ control_pca_info <- function(config, chunks) {
 # FAST QC is all or nothing: `FAST_QC: enabled: true` (the default) or `false`. It is the run checks of step 09 (probe
 # QC pass rate, bead count, detection p-value, non-unimodality of the betas, replicates, and the control-probe PCs for
 # information), their tables and plots in the FAST_qc_output folder, their pages in the report and the FAST QC RUN
-# STATUS on page 1. The block also has the thresholds of the checks, and its own `plots:` (each plot can be switched
+# STATUS on page 1. The block also has the thresholds of the checks, the `replicates:` settings and its own `plots:` (each plot can be switched
 # off; `plots: false` switches all of them off). With `enabled: false` nothing of this is made, and the folder
 # FAST_qc_output is not created. `FAST_QC: false` is the short way to write `enabled: false`.
 
@@ -270,10 +270,10 @@ fast_qc_plot_wanted <- function(config, key) {
   if (is.list(opt)) isTRUE(opt[[key]] %||% TRUE) else isTRUE(opt)
 }
 
-# The dip test and the replicate correlations of step 09 are part of FAST QC. The replicate correlations also
-# need `replicates: enabled: true` (that setting also decides how the samples are put in chunks)
+# The dip test and the replicate correlations of step 09 are part of FAST QC: they are made whenever FAST QC is on.
+# The sample sheet decides if there are any replicates (a study without replicates fails the replicate check)
 dip_test_enabled <- function(config) fast_qc_enabled(config)
-replicates_enabled <- function(config) fast_qc_enabled(config) && isTRUE(replicate_settings(config)$enabled)
+replicates_enabled <- function(config) fast_qc_enabled(config)
 
 # The checks of the probe QC pass rate, bead count and detection p-value, and the control-probe PCs together (a check
 # that cannot be calculated is NULL, with a warning; all are NULL when FAST QC is switched off)
